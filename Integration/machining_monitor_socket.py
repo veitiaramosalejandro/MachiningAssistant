@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import argparse
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import inspect
 import json
 import math
@@ -218,6 +218,7 @@ class _AnalysisSession:
     last_data: str | None = None
     latest_context: Payload | None = None
     latest_message: Payload | None = None
+    initial_contexts: dict[str, str] = field(default_factory=dict)
     audio: _AudioStreamWorker | None = None
 
 
@@ -230,6 +231,7 @@ class ReceivedAnalysisData:
     kind: str
     data: Payload
     position_seconds: float
+    ai_mode: int
 
     @classmethod
     def from_payload(cls, payload: Payload) -> "ReceivedAnalysisData":
@@ -241,12 +243,17 @@ class ReceivedAnalysisData:
             kind=normalized["kind"],
             data=dict(normalized["data"]),
             position_seconds=float(position),
+            ai_mode=normalized["aiMode"],
         )
 
     @property
     def context(self) -> Payload | None:
         value = self.data.get("Context", self.data.get("context"))
-        return value if isinstance(value, dict) else None
+        if isinstance(value, dict):
+            return value
+        # MachiningMonitor sends the complete MachiningContext directly in
+        # analysis.data; older bridge payloads wrapped it in Context.
+        return self.data if self.kind == "context" else None
 
     @property
     def events(self) -> tuple[Payload, ...]:
@@ -267,6 +274,7 @@ class ReceivedAnalysisData:
             "kind": self.kind,
             "data": self.data,
             "positionSeconds": self.position_seconds,
+            "aiMode": self.ai_mode,
         }
 
 
@@ -301,6 +309,22 @@ def _require_object(value: Any, name: str) -> Payload:
     return value
 
 
+def _redact_for_log(value: Any) -> Any:
+    """Keep protocol diagnostics useful without printing credentials or secrets."""
+    if isinstance(value, dict):
+        safe: dict[str, Any] = {}
+        for key, item in value.items():
+            normalized = str(key).casefold().replace("_", "")
+            if any(marker in normalized for marker in ("password", "secret", "token", "apikey", "privatekey", "credential")):
+                safe[str(key)] = "[redacted]"
+            else:
+                safe[str(key)] = _redact_for_log(item)
+        return safe
+    if isinstance(value, list):
+        return [_redact_for_log(item) for item in value]
+    return value
+
+
 def _uuid(value: Any, field: str, *, allow_empty: bool = False) -> str:
     try:
         parsed = UUID(str(value))
@@ -309,6 +333,14 @@ def _uuid(value: Any, field: str, *, allow_empty: bool = False) -> str:
     if not allow_empty and parsed.int == 0:
         raise ValueError(f"{field} must not be empty")
     return str(parsed)
+
+
+def _validate_ai_mode(value: Any, field: str = "aiMode") -> int:
+    # AIMode is serialized by MachiningMonitor as a numeric enum:
+    # None=0, Learn=1, Automatic=2, AnalyzeOnly=3.
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 3:
+        raise ValueError(f"{field} must be a numeric AIMode between 0 and 3")
+    return value
 
 
 def encode_message(message_type: str, request_id: str | UUID, payload: Payload) -> bytes:
@@ -344,8 +376,9 @@ async def read_message(reader: asyncio.StreamReader) -> dict[str, Any]:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("invalid UTF-8 JSON envelope") from exc
     typed_message = ReceivedSocketMessage.from_mapping(_require_object(message, "message"))
+
     if typed_message.payload != {}:
-        print(message)
+        print(_redact_for_log(message))
 
     return {
         "type": typed_message.message_type,
@@ -359,7 +392,7 @@ def _validate_start(payload: Payload) -> Payload:
     result = dict(payload)
     _reject_unknown_fields(
         result,
-        {"sessionId", "url", "username", "password", "machineId", "origin", "executionId", "leaseSeconds", "waitForAudio"},
+        {"sessionId", "url", "username", "password", "machineId", "origin", "executionId", "leaseSeconds", "waitForAudio", "aiMode"},
         "analysis.start",
     )
     result["sessionId"] = _uuid(result.get("sessionId"), "sessionId")
@@ -392,6 +425,7 @@ def _validate_start(payload: Payload) -> Payload:
         result["machineId"] = _uuid(result["machineId"], "machineId", allow_empty=True)
     if result.get("executionId") is not None and not isinstance(result["executionId"], str):
         raise ValueError("executionId must be a string or null")
+    result["aiMode"] = _validate_ai_mode(result.get("aiMode", 1))
     return result
 
 
@@ -409,7 +443,7 @@ def _validate_session_payload(
 def _validate_data(payload: Payload) -> Payload:
     result = _validate_session_payload(
         payload,
-        allowed_fields={"sessionId", "sequence", "kind", "data", "positionSeconds"},
+        allowed_fields={"sessionId", "sequence", "kind", "data", "positionSeconds", "aiMode"},
     )
     sequence = result.get("sequence")
     if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1:
@@ -423,6 +457,49 @@ def _validate_data(payload: Payload) -> Payload:
         raise ValueError("data is required")
     if not isinstance(result["data"], dict):
         raise ValueError("data must be an object")
+    result["aiMode"] = _validate_ai_mode(result.get("aiMode", 1))
+    return result
+
+
+def _validate_initial_context(payload: Payload) -> Payload:
+    result = dict(payload)
+    _reject_unknown_fields(
+        result,
+        {"sessionId", "revisionId", "context", "receivedAtUtc", "aiMode"},
+        "analysis.initialContext",
+    )
+    result["sessionId"] = _uuid(result.get("sessionId"), "sessionId")
+    result["revisionId"] = _uuid(result.get("revisionId"), "revisionId")
+    if not isinstance(result.get("context"), dict):
+        raise ValueError("context must be an object")
+    received_at = result.get("receivedAtUtc")
+    if not isinstance(received_at, str) or not received_at or len(received_at) > 128:
+        raise ValueError("receivedAtUtc must be a non-empty ISO-8601 string")
+    result["aiMode"] = _validate_ai_mode(result.get("aiMode", 1))
+    return result
+
+
+def _validate_machine_list(payload: Payload) -> Payload:
+    result = dict(payload)
+    _reject_unknown_fields(result, {"machines"}, "analysis.machineList")
+    machines = result.get("machines")
+    if not isinstance(machines, list):
+        raise ValueError("machines must be an array")
+    normalized: list[Payload] = []
+    for machine in machines:
+        if not isinstance(machine, dict):
+            raise ValueError("machineList entries must be objects")
+        _reject_unknown_fields(machine, {"machineId", "machineName", "aiMode", "playbackAIMode"}, "machineList entry")
+        item = dict(machine)
+        item["machineId"] = _uuid(item.get("machineId"), "machineId")
+        if not isinstance(item.get("machineName"), str) or not item["machineName"] or len(item["machineName"]) > 4096:
+            raise ValueError("machineName must be a non-empty string")
+        if "aiMode" in item and item["aiMode"] is not None:
+            item["aiMode"] = _validate_ai_mode(item["aiMode"], "aiMode")
+        if "playbackAIMode" in item and item["playbackAIMode"] is not None:
+            item["playbackAIMode"] = _validate_ai_mode(item["playbackAIMode"], "playbackAIMode")
+        normalized.append(item)
+    result["machines"] = normalized
     return result
 
 
@@ -452,6 +529,8 @@ class MachiningMonitorSocketServer:
         on_data: MessageHandler | None = None,
         on_stop: MessageHandler | None = None,
         on_heartbeat: MessageHandler | None = None,
+        on_initial_context: MessageHandler | None = None,
+        on_machine_list: MessageHandler | None = None,
         on_audio: AudioChunkHandler | None = None,
         ffmpeg: str = DEFAULT_FFMPEG,
         audio_transport: str = "tcp",
@@ -469,6 +548,8 @@ class MachiningMonitorSocketServer:
             "analysis.data": on_data,
             "analysis.stop": on_stop,
             "analysis.heartbeat": on_heartbeat,
+            "analysis.initialContext": on_initial_context,
+            "analysis.machineList": on_machine_list,
         }
         self._on_audio = on_audio
         self._ffmpeg = ffmpeg
@@ -558,13 +639,19 @@ class MachiningMonitorSocketServer:
     async def _dispatch(self, message_type: str, payload: Payload) -> Payload:
         await self._expire_sessions()
         if message_type == "analysis.ping":
-            return {"sessionId": str(UUID(int=0)), "state": "ready"}
+            return {"sessionId": str(UUID(int=0)), "state": "ready", "capabilities": ["machineList"]}
         if message_type == "analysis.start":
             payload = _validate_start(payload)
             return await self._start_session(payload)
+        elif message_type == "analysis.initialContext":
+            payload = _validate_initial_context(payload)
+            return await self._initial_context_session(payload)
         elif message_type == "analysis.data":
             payload = _validate_data(payload)
             return await self._data_session(payload)
+        elif message_type == "analysis.machineList":
+            payload = _validate_machine_list(payload)
+            return await self._call_global_handler("analysis.machineList", payload, "machineListAccepted")
         elif message_type in {"analysis.stop", "analysis.heartbeat"}:
             payload = _validate_session_payload(payload)
             if message_type == "analysis.stop":
@@ -585,6 +672,22 @@ class MachiningMonitorSocketServer:
         result = _require_object(result, "handler result")
         response = dict(result)
         response.setdefault("sessionId", payload["sessionId"])
+        if not isinstance(response.get("state"), str) or not response["state"]:
+            raise ValueError("handler result must contain a non-empty state")
+        return response
+
+    async def _call_global_handler(self, message_type: str, payload: Payload, default_state: str) -> Payload:
+        handler = self._handlers[message_type]
+        if handler is None:
+            return {"sessionId": str(UUID(int=0)), "state": default_state}
+        result = handler(payload)
+        if inspect.isawaitable(result):
+            result = await result
+        if isinstance(result, str):
+            return {"sessionId": str(UUID(int=0)), "state": result}
+        result = _require_object(result, "handler result")
+        response = dict(result)
+        response.setdefault("sessionId", str(UUID(int=0)))
         if not isinstance(response.get("state"), str) or not response["state"]:
             raise ValueError("handler result must contain a non-empty state")
         return response
@@ -653,6 +756,24 @@ class MachiningMonitorSocketServer:
         session.lease_deadline = time.monotonic() + session.start["leaseSeconds"]
         default_state = "dataAccepted" if session.audio and session.audio.is_receiving else "audioReconnecting"
         return await self._call_handler("analysis.data", payload, default_state)
+
+    async def _initial_context_session(self, payload: Payload) -> Payload:
+        session_id = payload["sessionId"]
+        session = self._sessions.get(session_id)
+        if session is None:
+            raise ValueError("unknown session")
+        revision_id = payload["revisionId"]
+        serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        previous = session.initial_contexts.get(revision_id)
+        if previous is not None and previous != serialized:
+            raise ValueError("conflicting initial context revision")
+        if previous is None:
+            response = await self._call_handler("analysis.initialContext", payload, "initialContextAccepted")
+            session.initial_contexts[revision_id] = serialized
+        else:
+            response = {"sessionId": session_id, "state": "initialContextAccepted"}
+        session.lease_deadline = time.monotonic() + session.start["leaseSeconds"]
+        return response
 
     async def _heartbeat_session(self, payload: Payload) -> Payload:
         session = self._sessions.get(payload["sessionId"])
@@ -730,6 +851,7 @@ async def _run_server(args: argparse.Namespace) -> None:
         audio_transport=args.audio_transport,
         audio_chunk_ms=args.audio_chunk_ms,
         on_start=bridge.on_start,
+        on_initial_context=bridge.on_initial_context,
         on_data=bridge.on_data,
         on_stop=bridge.on_stop,
         on_audio=bridge.on_audio,

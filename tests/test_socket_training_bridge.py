@@ -38,3 +38,36 @@ def test_machining_monitor_context_is_prepared_for_rtsp_training(tmp_path):
     assert row["events"] == [event]
     assert row["context"]["context"]["context"]["Parameters"]["SpindleSpeed"]["AdjustedRpm"] == 490
     assert build_stream_feature_vector(row["context"]).tolist() == pytest.approx([490.0, 100.0, 490.0, 364.0, 98.0, 356.72, 32.48])
+
+
+def test_current_direct_camel_case_context_is_prepared_for_rtsp_training(tmp_path):
+    bridge = SocketTrainingBridge(tmp_path, lambda _message: None)
+    session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
+    bridge.on_start({
+        "sessionId": session_id,
+        "url": "rtsp://127.0.0.1:8555/audio",
+        "origin": "Driver",
+    })
+
+    bridge.on_data({
+        "sessionId": session_id,
+        "sequence": 1,
+        "kind": "context",
+        "data": {
+            "schemaVersion": 6,
+            "contextId": "c1",
+            "machineId": "m1",
+            "driverSessionId": "d1",
+            "occurredAtUtc": "2026-12-03T10:00:00Z",
+            "tool": {"diameterMm": 12.5},
+            "parameters": {
+                "spindleSpeed": {"programmedRpm": 1200, "adjustmentPercent": 100, "adjustedRpm": 1200},
+                "feedRate": {"programmedMmPerMin": 300, "adjustmentPercent": 95, "adjustedMmPerMin": 285},
+            },
+        },
+        "positionSeconds": 0,
+        "aiMode": 2,
+    })
+
+    context = json.loads((tmp_path / session_id / "contexts.jsonl").read_text(encoding="utf-8"))
+    assert build_stream_feature_vector(context).tolist() == pytest.approx([1200, 100, 1200, 300, 95, 285, 12.5])

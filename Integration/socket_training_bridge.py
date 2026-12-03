@@ -58,6 +58,49 @@ def _stream_context_from_socket_context(raw: object, *, session_id: str, sequenc
     def field(name: str) -> Any:
         return raw.get(name, raw.get(name[:1].lower() + name[1:]))
 
+    # MachiningMonitor's current analysis.data payload is a direct
+    # MachiningContext (camelCase, with parameters/tool at the root). Keep it
+    # inside the independent stream contract instead of flattening it.
+    has_context_identity = any(
+        name in raw
+        for name in ("schemaVersion", "contextId", "machineId", "driverSessionId", "occurredAtUtc")
+    )
+    if has_context_identity and (
+        isinstance(raw.get("parameters"), dict)
+        or isinstance(raw.get("Parameters"), dict)
+        or isinstance(raw.get("tool"), dict)
+        or isinstance(raw.get("Tool"), dict)
+    ):
+        def member(value: object, name: str) -> Any:
+            if not isinstance(value, dict):
+                return None
+            return value.get(name, value.get(name[:1].lower() + name[1:]))
+
+        source_tool = raw.get("Tool", raw.get("tool"))
+        source_parameters = raw.get("Parameters", raw.get("parameters"))
+        source_spindle = member(source_parameters, "SpindleSpeed")
+        source_feed = member(source_parameters, "FeedRate")
+        normalized = dict(raw)
+        normalized["Tool"] = {"DiameterMm": member(source_tool, "DiameterMm")}
+        normalized["Parameters"] = {
+            "SpindleSpeed": {
+                "ProgrammedRpm": member(source_spindle, "ProgrammedRpm"),
+                "AdjustmentPercent": member(source_spindle, "AdjustmentPercent"),
+                "AdjustedRpm": member(source_spindle, "AdjustedRpm"),
+            },
+            "FeedRate": {
+                "ProgrammedMmPerMin": member(source_feed, "ProgrammedMmPerMin"),
+                "AdjustmentPercent": member(source_feed, "AdjustmentPercent"),
+                "AdjustedMmPerMin": member(source_feed, "AdjustedMmPerMin"),
+            },
+        }
+        return {
+            "type": "context",
+            "recordingId": field("ExecutionId") or session_id,
+            "sequence": sequence,
+            "context": {"context": normalized},
+        }
+
     # A sender may already provide the independent stream contract.
     if isinstance(raw.get("context"), dict) or isinstance(raw.get("parameters"), dict):
         candidate = dict(raw)
@@ -148,6 +191,7 @@ class SocketTrainingBridge:
                 "audio_windows_output": str(session_dir / "audio_windows"),
                 "aligned_training_output": str(session_dir / "aligned_training.jsonl"),
                 "socket_data_output": str(session_dir / "socket_data.jsonl"),
+                "initial_context_output": str(session_dir / "initial_contexts.jsonl"),
                 "context_output": str(session_dir / "contexts.jsonl"),
                 "latest_context": None,
                 "latest_context_error": None,
@@ -177,6 +221,18 @@ class SocketTrainingBridge:
             self._write_status(job)
         return "accepted"
 
+    def on_initial_context(self, payload: dict[str, Any]) -> str:
+        """Persist Analyzer baseline revisions without replacing a full snapshot."""
+        session_id = str(payload["sessionId"])
+        with self._lock:
+            job = self._sessions.get(session_id)
+            if job is None:
+                raise ValueError("socket training session does not exist")
+            _json_line(Path(job["initial_context_output"]), payload)
+            job["initial_context_revisions"] = int(job.get("initial_context_revisions", 0)) + 1
+            self._write_status(job)
+        return "initialContextAccepted"
+
     def on_data(self, payload: dict[str, Any]) -> str:
         session_id = str(payload["sessionId"])
         with self._lock:
@@ -197,7 +253,14 @@ class SocketTrainingBridge:
                 job["latest_events"] = events
             job["metadata_events"] = int(job["metadata_events"]) + len(events)
             job["latest_context_position_seconds"] = payload.get("positionSeconds")
-            raw_context = data.get("Context", data.get("context")) if isinstance(data, dict) else None
+            if isinstance(data, dict):
+                raw_context = data.get("Context", data.get("context"))
+                # The current MachiningMonitor contract sends the complete
+                # MachiningContext directly as data, without a Context wrapper.
+                if raw_context is None and payload.get("kind") == "context":
+                    raw_context = data
+            else:
+                raw_context = None
             if isinstance(raw_context, dict):
                 try:
                     context = _stream_context_from_socket_context(
