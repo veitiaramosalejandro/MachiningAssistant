@@ -1,0 +1,79 @@
+AudioRTSP para Mac — versão 1.0
+Mac Apple Silicon (incluindo M4), macOS 13 ou posterior
+
+ESTADO DESTA ENTREGA
+Código nativo Swift/AppKit e instalador para compilar no seu Mac.
+Não é uma aplicação pré-compilada. Foi preparada em Windows: a compilação,
+a autorização do microfone e a transmissão real ainda não foram testadas em macOS.
+Não requer Docker, PowerShell nem Rosetta.
+
+INSTALAÇÃO
+1. Extraia o ZIP para uma pasta no Mac.
+2. Abra o Terminal, escreva bash seguido de um espaço, arraste Instalar.command
+   para o Terminal e prima Enter. Também pode abrir por duplo clique.
+3. Se faltar Homebrew, o instalador abre https://brew.sh. Siga a instalação
+   oficial e volte a executar Instalar.command.
+4. Se faltarem as ferramentas de desenvolvimento Apple, aceite a instalação
+   apresentada e volte a executar Instalar.command quando terminar.
+5. O instalador instala FFmpeg e MediaMTX via Homebrew, compila para ARM64,
+   assina localmente e abre ~/Applications/AudioRTSP.app.
+   Precisa de Internet na instalação. A transmissão local não precisa de Internet.
+
+UTILIZAÇÃO
+1. Autorize o microfone quando solicitado.
+2. Selecione o microfone integrado do Mac. Os nomes dependem do equipamento e
+   do idioma do sistema. Clique Atualizar entradas se necessário.
+3. Escolha qualidade, canais e porta (8554 por defeito). Mono é adequado a voz.
+4. Para restringir a leitura, marque Exigir utilizador e palavra-passe e preencha
+   ambos os campos antes de iniciar.
+5. Clique Iniciar transmissão e espere pelo estado A transmitir.
+6. No VLC ou no seu monitor, abra rtsp://IP-DO-MAC:8554/audio com transporte TCP.
+   O IP sugerido pode pertencer a outra interface se existirem VPNs ou várias
+   redes. Confirme o IP em Definições do Sistema → Rede → ligação ativa.
+7. Se ativou autenticação, introduza as credenciais no leitor.
+8. Clique Parar para libertar o microfone. Fechar a janela ou sair também para.
+   Pode minimizar a janela e continuar a transmitir.
+
+VERIFICAÇÃO NO MAC
+- Confirme que a instalação termina e a janela abre.
+- Confirme que o microfone integrado aparece e que o pedido de permissão surge.
+- Inicie e ouça no próprio Mac: rtsp://127.0.0.1:8554/audio.
+- Ouça noutro computador da mesma rede usando o IP do Mac.
+- Ative autenticação: sem credenciais e com palavra-passe errada deve falhar;
+  com as credenciais certas deve reproduzir áudio.
+- Pare: o leitor deve deixar de receber e o indicador do microfone deve apagar.
+- Volte a iniciar; feche a aplicação e confirme que deixa de transmitir.
+- Tente uma porta já ocupada: deve apresentar falha sem terminar outro serviço.
+
+RESOLUÇÃO DE PROBLEMAS
+- Permissão recusada: Definições do Sistema → Privacidade e Segurança → Microfone;
+  autorize AudioRTSP (e FFmpeg ou Terminal, caso o sistema os apresente).
+  Feche e volte a abrir a aplicação.
+- Se o macOS pedir acesso à rede local ou à firewall, permita para a sua rede.
+- Falha ao iniciar: confirme a entrada e uma porta livre. Feche outra instância.
+  Para atualizar dependências, execute brew upgrade ffmpeg mediamtx.
+- Não reinstale enquanto a aplicação estiver aberta.
+- Pode atualizar entradas quando a transmissão está parada.
+
+LIMITES
+Esta primeira versão não instala serviço nem arranque automático, não guarda
+preferências entre sessões e não reinicia automaticamente após uma falha.
+O Mac deve permanecer acordado; suspender interrompe a transmissão.
+O estado A transmitir confirma que o servidor recebeu o publicador de áudio;
+a audição num leitor é a confirmação final do som e da ligação de rede.
+RTSP não está cifrado. Utilize numa rede de confiança; a palavra-passe controla
+acesso, mas não cifra o áudio. Sem autenticação, qualquer cliente com acesso à
+porta pode ouvir. Não configure encaminhamento desta porta para a Internet.
+Não são guardados ficheiros de áudio nem logs contínuos. A configuração temporária
+contém hashes das credenciais e é eliminada ao parar normalmente.
+
+REMOÇÃO
+Feche AudioRTSP e remova ~/Applications/AudioRTSP.app e, se existir,
+~/Library/Application Support/AudioRTSP. As dependências Homebrew são partilhadas
+e não são removidas automaticamente.
+
+REFERÊNCIAS
+https://ffmpeg.org/ffmpeg-devices.html#avfoundation
+https://mediamtx.org/docs/references/configuration-file
+https://formulae.brew.sh/formula/mediamtx
+https://brew.sh

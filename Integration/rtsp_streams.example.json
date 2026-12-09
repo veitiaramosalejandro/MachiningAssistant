@@ -1,0 +1,19 @@
+{
+  "plugins": [],
+  "streams": [
+    {
+      "name": "machine_01",
+      "url": "rtsp://192.0.2.10:8554/audio",
+      "model": "cnn",
+      "task": "classification",
+      "checkpoint": "../runs/train/YOUR_CNN_RUN/classification/cnn/best.pt"
+    },
+    {
+      "name": "machine_02",
+      "url": "rtsp://192.0.2.20:8554/audio",
+      "model": "lstm",
+      "task": "classification",
+      "checkpoint": "../runs/train/YOUR_LSTM_RUN/classification/lstm/best.pt"
+    }
+  ]
+}
