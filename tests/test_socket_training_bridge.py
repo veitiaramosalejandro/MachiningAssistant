@@ -99,3 +99,31 @@ def test_initial_context_persistence_is_idempotent_and_rejects_conflicts(tmp_pat
     conflict["context"] = {"programName": "OTHER.NC"}
     with pytest.raises(ValueError, match="conflicting initial context revision"):
         bridge.on_initial_context(conflict)
+
+
+def test_existing_active_session_is_restored_without_duplicate_initial_context(tmp_path):
+    session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
+    revision_id = "7d6a9c5e-6888-4d0e-9f48-4efb6f6ec9e6"
+    start = {
+        "sessionId": session_id,
+        "url": "rtsp://127.0.0.1:8555/audio",
+        "origin": "Driver",
+        "executionId": "execution-1",
+    }
+    payload = {
+        "sessionId": session_id,
+        "revisionId": revision_id,
+        "context": {"programName": "OPERATOR.NC"},
+        "receivedAtUtc": "2026-12-03T10:00:00+00:00",
+        "aiMode": 1,
+    }
+
+    first = SocketTrainingBridge(tmp_path, lambda _message: None)
+    first.on_start(start)
+    first.on_initial_context(payload)
+
+    restored = SocketTrainingBridge(tmp_path, lambda _message: None)
+    assert restored.on_start(start) == "accepted"
+    assert restored.on_initial_context(dict(payload)) == "initialContextAccepted"
+    persisted = (tmp_path / session_id / "initial_contexts.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(persisted) == 1

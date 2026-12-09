@@ -62,9 +62,10 @@ class _SocketRequestError(ValueError):
 class _SocketHandlerError(RuntimeError):
     """An application callback failed after protocol validation succeeded."""
 
-    def __init__(self, handler_type: str) -> None:
+    def __init__(self, handler_type: str, exception_type: str) -> None:
         super().__init__(handler_type)
         self.handler_type = handler_type
+        self.exception_type = exception_type
 
 
 def _audio_source_url(url: str, username: str, password: str) -> str:
@@ -313,9 +314,11 @@ class ReceivedSocketMessage:
         message_type = message.get("type")
         if not isinstance(message_type, str) or not 0 < len(message_type) <= 64:
             raise ValueError("message type must contain 1..64 characters")
+        request_id = message.get("requestId")
+        _uuid(request_id, "requestId")
         return cls(
             message_type=message_type,
-            request_id=_uuid(message.get("requestId"), "requestId"),
+            request_id=request_id if isinstance(request_id, str) else str(request_id),
             payload=_require_object(message.get("payload"), "payload"),
             version=PROTOCOL_VERSION,
         )
@@ -324,22 +327,6 @@ class ReceivedSocketMessage:
 def _require_object(value: Any, name: str) -> Payload:
     if not isinstance(value, dict):
         raise ValueError(f"{name} must be a JSON object")
-    return value
-
-
-def _redact_for_log(value: Any) -> Any:
-    """Keep protocol diagnostics useful without printing credentials or secrets."""
-    if isinstance(value, dict):
-        safe: dict[str, Any] = {}
-        for key, item in value.items():
-            normalized = str(key).casefold().replace("_", "")
-            if any(marker in normalized for marker in ("password", "secret", "token", "apikey", "privatekey", "credential")):
-                safe[str(key)] = "[redacted]"
-            else:
-                safe[str(key)] = _redact_for_log(item)
-        return safe
-    if isinstance(value, list):
-        return [_redact_for_log(item) for item in value]
     return value
 
 
@@ -365,7 +352,8 @@ def encode_message(message_type: str, request_id: str | UUID, payload: Payload) 
     """Encode one MachiningMonitor-compatible length-prefixed JSON frame."""
     if not message_type or len(message_type) > 64:
         raise ValueError("message type must contain 1..64 characters")
-    request = _uuid(request_id, "requestId")
+    request = str(request_id)
+    _uuid(request, "requestId")
     body = json.dumps(
         {
             "type": message_type,
@@ -394,9 +382,6 @@ async def read_message(reader: asyncio.StreamReader) -> dict[str, Any]:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("invalid UTF-8 JSON envelope") from exc
     typed_message = ReceivedSocketMessage.from_mapping(_require_object(message, "message"))
-
-    if typed_message.payload != {} and typed_message.message_type not in {"analysis.heartbeat"}:
-        print(_redact_for_log(message))
 
     return {
         "type": typed_message.message_type,
@@ -651,7 +636,11 @@ class MachiningMonitorSocketServer:
                     self._log_request(message, result="rejected", reason=exc.category)
                     break
                 except _SocketHandlerError as exc:
-                    self._log_request(message, result="error", reason=f"handler_{exc.handler_type}")
+                    self._log_request(
+                        message,
+                        result="error",
+                        reason=f"handler_{exc.handler_type}_{exc.exception_type}",
+                    )
                     break
                 except ValueError:
                     self._log_request(message, result="rejected", reason="validation_error")
@@ -689,11 +678,19 @@ class MachiningMonitorSocketServer:
         payload = message.get("payload") if isinstance(message, dict) else None
         session_id = payload.get("sessionId", "-") if isinstance(payload, dict) else "-"
         revision_id = payload.get("revisionId", "-") if isinstance(payload, dict) else "-"
-        # self._logger(
-        #     "Analyzer request "
-        #     f"type={message_type} requestId={request_id} sessionId={session_id} "
-        #     f"revisionId={revision_id} result={result} reason={reason}"
-        # )
+        if result == "accepted" and message_type not in {
+            "analysis.start",
+            "analysis.initialContext",
+            "analysis.data",
+            "analysis.machineList",
+            "analysis.stop",
+        }:
+            return
+        self._logger(
+            "Analyzer request "
+            f"type={message_type} requestId={request_id} sessionId={session_id} "
+            f"revisionId={revision_id} result={result} reason={reason}"
+        )
 
     @staticmethod
     def _safe_protocol_reason(exc: BaseException) -> str:
@@ -740,7 +737,7 @@ class MachiningMonitorSocketServer:
             if inspect.isawaitable(result):
                 result = await result
         except Exception as exc:
-            raise _SocketHandlerError(message_type) from exc
+            raise _SocketHandlerError(message_type, type(exc).__name__) from exc
         if isinstance(result, str):
             return {"sessionId": payload["sessionId"], "state": result}
         result = _require_object(result, "handler result")
@@ -759,7 +756,7 @@ class MachiningMonitorSocketServer:
             if inspect.isawaitable(result):
                 result = await result
         except Exception as exc:
-            raise _SocketHandlerError(message_type) from exc
+            raise _SocketHandlerError(message_type, type(exc).__name__) from exc
         if isinstance(result, str):
             return {"sessionId": str(UUID(int=0)), "state": result}
         result = _require_object(result, "handler result")

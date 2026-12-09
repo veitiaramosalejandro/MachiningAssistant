@@ -164,6 +164,17 @@ class SocketTrainingBridge:
             if session_id in self._sessions:
                 return "accepted"
             session_dir = self.root / session_id
+            if session_dir.exists():
+                if not session_dir.is_dir():
+                    raise ValueError("existing socket training session is not a directory")
+                job = self._restore_session(session_dir, session_id, payload)
+                Path(job["audio_windows_output"]).mkdir(parents=True, exist_ok=True)
+                self._sessions[session_id] = job
+                self._initial_context_payloads[session_id] = self._load_initial_contexts(
+                    Path(job["initial_context_output"]), session_id
+                )
+                self._write_status(job)
+                return "accepted"
             session_dir.mkdir(parents=True, exist_ok=False)
             job = {
                 "listener_id": session_id,
@@ -222,6 +233,86 @@ class SocketTrainingBridge:
             self._initial_context_payloads[session_id] = {}
             self._write_status(job)
         return "accepted"
+
+    def _restore_session(self, session_dir: Path, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        metadata_path = session_dir / "session.metadata.json"
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("existing socket training session metadata is invalid") from exc
+        if not isinstance(metadata, dict) or metadata.get("session_id") != session_id:
+            raise ValueError("existing socket training session identity conflict")
+        if metadata.get("status") in {"stopped", "completed"}:
+            raise ValueError("socket training session already ended")
+
+        expected = {
+            "origin": payload.get("origin"),
+            "machine_id": payload.get("machineId"),
+            "execution_id": payload.get("executionId"),
+            "rtsp_url": self._redact_url(str(payload["url"])),
+        }
+        for key, value in expected.items():
+            stored = metadata.get(key)
+            if stored is not None and stored != value:
+                raise ValueError("existing socket training session identity conflict")
+
+        job = dict(metadata)
+        job.update({
+            "listener_id": session_id,
+            "session_id": session_id,
+            "status": "starting",
+            "pid": os.getpid(),
+            "origin": expected["origin"],
+            "machine_id": expected["machine_id"],
+            "execution_id": expected["execution_id"],
+            "rtsp_url": expected["rtsp_url"],
+            "transport": self.transport,
+            "session_dir": str(session_dir),
+            "output": str(session_dir / "live_predictions.jsonl"),
+            "metadata_output": str(session_dir / "session.metadata.json"),
+            "log": str(session_dir / "listener.log"),
+            "metadata_stream_output": str(session_dir / "stream_metadata.jsonl"),
+            "metadata_status_output": str(session_dir / "metadata.status.json"),
+            "metadata_log": str(session_dir / "metadata.listener.log"),
+            "audio_windows_output": str(session_dir / "audio_windows"),
+            "aligned_training_output": str(session_dir / "aligned_training.jsonl"),
+            "socket_data_output": str(session_dir / "socket_data.jsonl"),
+            "initial_context_output": str(session_dir / "initial_contexts.jsonl"),
+            "context_output": str(session_dir / "contexts.jsonl"),
+            "pending_audio": bytearray(),
+            "metadata_status": "starting",
+            "metadata_return_code": None,
+            "stop_received": False,
+            "stop_received_at": None,
+        })
+        job.pop("stopped_at", None)
+        return job
+
+    @staticmethod
+    def _load_initial_contexts(path: Path, session_id: str) -> dict[str, str]:
+        result: dict[str, str] = {}
+        if not path.is_file():
+            return result
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ValueError("existing initial context storage is unreadable") from exc
+        for line in lines:
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError("existing initial context storage is invalid") from exc
+            if not isinstance(payload, dict) or payload.get("sessionId") != session_id:
+                raise ValueError("existing initial context storage has an invalid session")
+            revision_id = payload.get("revisionId")
+            if not isinstance(revision_id, str):
+                raise ValueError("existing initial context storage has an invalid revision")
+            serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
+            previous = result.get(revision_id)
+            if previous is not None and previous != serialized:
+                raise ValueError("conflicting persisted initial context revision")
+            result[revision_id] = serialized
+        return result
 
     def on_initial_context(self, payload: dict[str, Any]) -> str:
         """Persist Analyzer baseline revisions without replacing a full snapshot."""
