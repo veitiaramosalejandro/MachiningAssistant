@@ -12,10 +12,9 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import fourclass_prediction as prediction
 from Dataset.Preprocessing import fourclass_data
-from Dataset.Preprocessing.cnc_features import CncFeatureNormalizer, FEATURE_NAMES
 
 
-DEFAULT_NAMES = ['good', 'sufficient', 'bad', 'very_bad']
+DEFAULT_NAMES = ['Non-conforming', 'Deficient', 'Conforming', 'Good', 'Excellent']
 
 
 @dataclass
@@ -40,20 +39,6 @@ class TinyClassifier(torch.nn.Module):
         return {'logits': self.head(features)}
 
 
-class TinyMultimodalClassifier(torch.nn.Module):
-    def __init__(self, config, num_classes, context_dim, context_embedding_dim):
-        super().__init__()
-        self.head = torch.nn.Linear(config.input_channels + context_dim, num_classes)
-        self.received_context = None
-
-    def forward(self, values, reconstruct=True, *, context=None):
-        assert reconstruct is False
-        assert context is not None and context.shape[0] == values.shape[0]
-        self.received_context = context.detach().clone()
-        features = values[:, :fourclass_data.VALID_FRAMES].mean(dim=1)
-        return {'logits': self.head(torch.cat((features, context), dim=-1))}
-
-
 def save_checkpoint(path, family='CNN1D-VAE', names=None, *, synthetic=True):
     names = DEFAULT_NAMES if names is None else names
     config = TinyConfig(fourclass_data.model_input_length(family))
@@ -73,33 +58,6 @@ def save_checkpoint(path, family='CNN1D-VAE', names=None, *, synthetic=True):
     return payload
 
 
-def context_payload():
-    return {
-        'SchemaVersion': 1, 'ContextId': 'ctx-1', 'MachineId': 'machine-1',
-        'DriverSessionId': 'session-1', 'OccurredAtUtc': '2026-01-01T00:00:00Z',
-        'ActualSpindleRpm': 8000, 'ActualFeedMmPerMin': 1200,
-        'SPowerPercent': 40, 'WPowerPercent': 20,
-        'ToolDiameterMm': 10, 'ToolTeethCount': 4,
-        'ToolRemainingUsePercent': 90,
-    }
-
-
-def save_multimodal_checkpoint(path):
-    names = DEFAULT_NAMES
-    config = TinyConfig(fourclass_data.model_input_length('CNN1D-VAE'))
-    normalizer = CncFeatureNormalizer.fit_contexts([context_payload(), {
-        **context_payload(), 'ContextId': 'ctx-2', 'ActualSpindleRpm': 9000,
-    }])
-    model = TinyMultimodalClassifier(config, len(names), len(FEATURE_NAMES), 8)
-    torch.save({
-        'task': 'classification', 'model_family': 'CNN1D-VAE', 'model_config': asdict(config),
-        'sample_rate': 44100, 'valid_frames': 220500, 'class_names': names,
-        'num_classes': len(names), 'normalizer': {'mean_pcm': [10., -20.], 'scale_pcm': [2., 4.]},
-        'context_dim': len(FEATURE_NAMES), 'context_embedding_dim': 8,
-        'context_normalizer': normalizer.to_dict(), 'model_state_dict': model.state_dict(),
-    }, path)
-
-
 def save_wav(path, frames=220500, sample_rate=44100, channels=2):
     pcm = np.empty((frames, channels), dtype='<i2')
     pcm[:, 0] = 12
@@ -112,7 +70,7 @@ def save_wav(path, frames=220500, sample_rate=44100, channels=2):
 
 @pytest.mark.parametrize('family,length,padding', [('CNN1D-VAE', 220544, 44), ('LSTM-VAE', 220500, 0)])
 def test_full_wav_reuses_saved_normalizer_and_shared_padding(tmp_path, monkeypatch, family, length, padding):
-    checkpoint, wav = tmp_path/'saved.pt', tmp_path/'named_good.wav'
+    checkpoint, wav = tmp_path/'saved.pt', tmp_path/'named_Non-conforming.wav'
     save_checkpoint(checkpoint, family)
     save_wav(wav)
 
@@ -130,8 +88,10 @@ def test_full_wav_reuses_saved_normalizer_and_shared_padding(tmp_path, monkeypat
         assert torch.count_nonzero(engine.model.received[0, 220500:]) == 0
     assert result['padded_frames'] == padding and result['duration_seconds'] == 5.0
     assert result['class_names'] == DEFAULT_NAMES
-    assert result['predicted_label'] == 'very_bad'  # waveform filename is not a feature
-    assert result['predicted_class_index'] == 3
+    assert result['num_classes'] == engine.model.head.out_features == 5
+    assert list(result['class_probabilities']) == DEFAULT_NAMES
+    assert result['predicted_label'] == 'Excellent'  # waveform filename is not a feature
+    assert result['predicted_class_index'] == 4
     assert result['confidence'] == max(result['class_probabilities'].values())
     assert sum(result['class_probabilities'].values()) == pytest.approx(1., abs=1e-7)
     assert result['confidence_uncalibrated'] is True and result['normalizer_refitted'] is False
@@ -166,23 +126,6 @@ def test_pcm_and_wav_share_preprocessing_and_predictions(tmp_path):
         engine.predict_pcm(pcm, sample_rate=48000)
 
 
-def test_multimodal_prediction_normalizes_context_and_reports_schema(tmp_path):
-    checkpoint, wav = tmp_path/'multimodal.pt', tmp_path/'sample.wav'
-    save_multimodal_checkpoint(checkpoint)
-    save_wav(wav)
-    engine = prediction.WavClassifier(
-        checkpoint, 'CNN1D-VAE', TinyMultimodalClassifier, TinyConfig, device='cpu'
-    )
-    result = engine.predict_wav(wav, context=context_payload())
-    assert result['context_used_by_model'] is True
-    assert result['context_schema_version'] == 2
-    assert result['context_features'] == list(FEATURE_NAMES)
-    assert engine.model.received_context.shape == (1, len(FEATURE_NAMES))
-    assert torch.isfinite(engine.model.received_context).all()
-    with pytest.raises(ValueError, match='required'):
-        engine.predict_pcm(np.zeros((220500, 2), dtype=np.float32))
-
-
 @pytest.mark.parametrize('change,match', [
     ({'task': 'reconstruction'}, 'classification checkpoint'),
     ({'model_family': 'LSTM-VAE'}, 'model_family'),
@@ -205,12 +148,13 @@ def test_incompatible_checkpoints_are_rejected(tmp_path, change, match):
 
 def test_legacy_fourclass_task_keeps_saved_mapping(tmp_path):
     path = tmp_path/'legacy_fourclass.pt'
-    payload = save_checkpoint(path)
+    legacy_names = ['good', 'sufficient', 'bad', 'very_bad']
+    payload = save_checkpoint(path, names=legacy_names)
     payload['task'] = 'fourclass'
     del payload['num_classes']
     torch.save(payload, path)
     engine = prediction.WavClassifier(path, 'CNN1D-VAE', TinyClassifier, TinyConfig)
-    assert engine.class_names == DEFAULT_NAMES and engine.model.head.out_features == 4
+    assert engine.class_names == legacy_names and engine.model.head.out_features == 4
 
 
 @pytest.mark.parametrize('frames,rate,channels', [(220499, 44100, 2), (441000, 44100, 2), (220500, 48000, 2), (220500, 44100, 1)])
@@ -233,13 +177,15 @@ def test_cli_writes_dynamic_probabilities_and_concise_english_output(tmp_path, c
     ]) == 0
     result = json.loads(output.read_text())
     assert result['checkpoint_file'] == str(checkpoint.resolve())
-    assert result['predicted_label'] == 'very_bad'
+    assert result['predicted_label'] == 'Excellent'
     text = capsys.readouterr().out
     assert text.startswith('Checkpoint loaded successfully.\n' + '-'*64)
     assert text.rstrip().endswith('-'*64)
-    for name in DEFAULT_NAMES:
-        assert f'{name}:' in text
-    assert 'uncalibrated softmax' in text
+    assert list(result['class_probabilities']) == DEFAULT_NAMES
+    assert all(f'{name}:' not in text for name in DEFAULT_NAMES)
+    assert 'Time window: 0.000–5.000 s' in text
+    assert 'Predicted quality: Excellent' in text
+    assert 'uncalibrated' not in text
     assert 'Synthetic signal classes; scores are not real fault or machining-quality probabilities.' not in text
 
 

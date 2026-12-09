@@ -229,8 +229,8 @@ def test_cli_loads_once_and_writes_dynamic_predictions_and_report(tmp_path, monk
     assert all(set(row['class_probabilities']) == set(NAMES) for row in rows)
     console = capsys.readouterr().out
     assert console.count('Checkpoint loaded successfully.') == 1
-    assert 'Window 0:' in console and 'Window 1:' in console
-    assert 'uncalibrated' in console
+    assert 'Time window: 0.000–5.000 s' in console and 'Time window: 5.000–10.000 s' in console
+    assert 'uncalibrated' not in console and 'confidence=' not in console
 
 
 def test_cli_rejects_output_overwriting_a_source(tmp_path):

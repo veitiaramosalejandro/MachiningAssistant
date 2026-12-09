@@ -6,16 +6,154 @@ head size come from the checkpoint, never from the current dataset labels.json.
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 import json
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from Dataset.Preprocessing.cnc_features import CncFeatureNormalizer, FEATURE_NAMES
 from Dataset.Preprocessing import fourclass_data
+from Dataset.Preprocessing.quality_context import (
+    MAX_ADJUSTMENT_PERCENT, MIN_ADJUSTMENT_PERCENT, context_for_recording, context_size,
+    context_values, encode_context, normalize_category, read_context_timeline,
+)
 from device_support import resolve_device
-from Integration.rtsp_cnc_metadata import STREAM_FEATURE_NAMES, StreamFeatureNormalizer
+
+
+MATERIAL_DISPLAY_NAMES = {
+    'aço inox': 'Stainless steel',
+    'aco inox': 'Stainless steel',
+    'stainless steel': 'Stainless steel',
+    'aço 2316': '2316 steel',
+    'aco 2316': '2316 steel',
+    '2316 steel': '2316 steel',
+    'aço': 'Steel',
+    'aco': 'Steel',
+    'steel': 'Steel',
+}
+OPERATION_DISPLAY_NAMES = {
+    'acabamento': 'Finishing',
+    'acertar planos na caixa': 'Leveling flat surfaces in the pocket',
+    'apenas rotação': 'Spindle rotation only',
+    'aquecimento': 'Warm-up',
+    'desbaste': 'Roughing',
+    'desbaste de superfície 1, com passos laterais': 'Surface 1 roughing with lateral passes',
+    'desbaste de superfície 2, com passos laterais': 'Surface 2 roughing with lateral passes',
+    'desbaste dos locks em vortex - abertura de caixa': 'Pocket roughing',
+    'limpeza ar': 'Air cleaning',
+    'limpeza ar + rotação': 'Air cleaning with spindle rotation',
+    'limpeza ar + rotação + movimento': 'Air cleaning with spindle rotation and axis movement',
+    'limpeza água': 'Water cleaning',
+    'limpeza água (interna)': 'Internal water cleaning',
+    'limpeza água + rotação': 'Water cleaning with spindle rotation',
+    'limpeza água + rotação + movimento': 'Water cleaning with spindle rotation and axis movement',
+    'máquina parada': 'Machine stopped',
+    'medição': 'Measurement',
+    'medição da ferramenta': 'Tool measurement',
+    'troca de ferramenta': 'Tool change',
+}
+STRATEGY_DISPLAY_NAMES = {'vortex': 'Vortex', 'raster flat': 'Raster flat', 'offset flat': 'Offset flat'}
+TOOL_DISPLAY_NAMES = {
+    'apalpador': 'Touch probe',
+    'fresa de desbaste': 'Roughing mill',
+    'fresa de topo': 'End mill',
+    'freza de topo': 'End mill',
+    'roca de desbaste': 'Roughing cutter',
+    'roca de acabamento': 'Finishing cutter',
+}
+
+
+def display_name(value, names):
+    key = normalize_category(value)
+    if key is None:
+        return None
+    return names.get(key, value.strip())
+
+
+def print_adjustment_recommendations(result):
+    for name in ('feed', 'spindle'):
+        percent_range = result.get(f'recommended_{name}_percent_range')
+        band = result.get(f'recommended_{name}_band')
+        if percent_range is not None:
+            lower, upper = percent_range
+            recommendation = f'{lower:g}% to {upper:g}%'
+        elif band is not None:
+            recommendation = f'Band {band}'
+        else:
+            recommendation = 'Unavailable'
+        print(f'Recommended {name} adjustment: {recommendation}', flush=True)
+
+
+def print_quality_result(result, start_s, end_s):
+    print(' Input Context '.center(64, '-'), flush=True)
+    print(f"Time window: {start_s:.3f}–{end_s:.3f} s", flush=True)
+    if 'part_material_display' in result:
+        print(f"Material: {result['part_material_display']}", flush=True)
+    if 'machining_context' in result:
+        context = result['machining_context']
+        print(f"Operation: {context['operation'] or 'Unavailable'}", flush=True)
+        print(f"Strategy: {context['strategy'] or 'Unavailable'}", flush=True)
+        tool = [context['tool_type']] if context['tool_type'] else []
+        if context['tool_diameter_mm'] is not None:
+            tool.append(f"{context['tool_diameter_mm']:g} mm diameter")
+        if context['tool_flutes'] is not None:
+            flutes = int(context['tool_flutes'])
+            tool.append(f"{flutes} {'flute' if flutes == 1 else 'flutes'}")
+        print(f"Tool: {' | '.join(tool) or 'Unavailable'}", flush=True)
+        for name in ('feed', 'spindle'):
+            percent = context[f'{name}_adjustment_percent']
+            status = context.get(f'{name}_adjustment_status')
+            if percent is not None:
+                display = f'{percent:.2f}'.rstrip('0').rstrip('.') + '%'
+                if status == 'outside_range':
+                    display += f' (outside model range {MIN_ADJUSTMENT_PERCENT}–{MAX_ADJUSTMENT_PERCENT}%)'
+            elif status == 'changed_within_window':
+                display = 'Changed during this window'
+            elif status == 'partially_recorded':
+                display = 'Partially recorded'
+            else:
+                display = 'Unavailable'
+            print(f'Current {name} adjustment: {display}', flush=True)
+    print(' Prediction Results '.center(64, '-'), flush=True)
+    print(f"Predicted quality: {result['predicted_label']}", flush=True)
+    if 'recommended_feed_band' in result or 'recommended_spindle_band' in result:
+        print_adjustment_recommendations(result)
+
+
+def wav_context_timeline(predictor, wav_path, context_path=None):
+    """Read context whose zero time matches the input WAV playback clock."""
+    if context_path is not None:
+        return read_context_timeline(context_path)
+    requires_context = bool(getattr(predictor, 'context_schema', None))
+    wav_path = Path(wav_path).expanduser().resolve()
+    if wav_path.name == 'audio_000000.wav' and (requires_context or isinstance(predictor, WavClassifier)):
+        try:
+            timeline = context_for_recording(wav_path.parent)
+        except (OSError, ValueError):
+            if requires_context:
+                raise
+        else:
+            if timeline.source_path is not None:
+                return timeline
+    if requires_context:
+        raise ValueError('This checkpoint requires CNC context. Provide --context with a JSON file aligned to the WAV.')
+    return None
+
+
+def load_material_quality_heads(model, states):
+    """Restore any explicitly saved specialist heads on the same encoder."""
+    if not isinstance(states, dict):
+        raise ValueError('material_quality_heads must map material names to saved head weights')
+    heads = {}
+    for material, weights in states.items():
+        key = normalize_category(material)
+        if key is None or key in heads:
+            raise ValueError(f'Invalid or duplicate expert material: {material!r}')
+        head = deepcopy(model.quality_head)
+        head.load_state_dict(weights)
+        heads[key] = head.eval()
+    return heads
 
 
 class WavClassifier:
@@ -23,12 +161,10 @@ class WavClassifier:
         self.checkpoint_file = Path(checkpoint).expanduser().resolve()
         state = torch.load(self.checkpoint_file, weights_only=True, map_location='cpu')
         if state.get('task') not in ('classification', 'fourclass'):
-            raise ValueError(
-                'Expected a WAV classification checkpoint; reconstruction and MSM checkpoints are unsupported')
+            raise ValueError('Expected a WAV classification checkpoint; reconstruction and MSM checkpoints are unsupported')
         if state.get('model_family') != model_family:
             raise ValueError(f'Checkpoint model_family must be {model_family}')
-        if state.get('sample_rate') != fourclass_data.SAMPLE_RATE or state.get(
-                'valid_frames') != fourclass_data.VALID_FRAMES:
+        if state.get('sample_rate') != fourclass_data.SAMPLE_RATE or state.get('valid_frames') != fourclass_data.VALID_FRAMES:
             raise ValueError('Checkpoint must describe a complete 44100 Hz, 220500-frame WAV sample')
         names = state.get('class_names')
         if (not isinstance(names, (list, tuple)) or len(names) < 2
@@ -41,27 +177,6 @@ class WavClassifier:
         self.sample_rate = state['sample_rate']
         self.valid_frames = state['valid_frames']
         self.input_length = fourclass_data.model_input_length(model_family)
-        self.context_dim = int(state.get('context_dim', 0))
-        self.context_contract = state.get('context_contract', 'machining_context')
-        if self.context_contract not in {'machining_context', 'rtsp_stream'}:
-            raise ValueError(f'Unsupported CNC context contract: {self.context_contract}')
-        self.context_features = list(STREAM_FEATURE_NAMES if self.context_contract == 'rtsp_stream' else FEATURE_NAMES)
-        self.context_embedding_dim = int(state.get('context_embedding_dim', 8))
-        self.context_normalizer = None
-        if self.context_dim:
-            if model_family != 'CNN1D-VAE':
-                raise ValueError('CNC multimodal inference is supported only for CNN1D-VAE')
-            if self.context_dim != len(self.context_features):
-                raise ValueError('Checkpoint context_dim does not match the CNC feature schema')
-            try:
-                normalizer_payload = state['context_normalizer']
-                self.context_normalizer = (
-                    StreamFeatureNormalizer.from_dict(normalizer_payload)
-                    if self.context_contract == 'rtsp_stream'
-                    else CncFeatureNormalizer.from_dict(normalizer_payload)
-                )
-            except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError('Checkpoint lacks a valid CNC context normalizer') from exc
         config = state.get('model_config')
         if (not isinstance(config, dict) or config.get('sequence_length') != self.input_length
                 or config.get('input_channels') != fourclass_data.CHANNELS):
@@ -79,119 +194,91 @@ class WavClassifier:
         if 'model_state_dict' not in state:
             raise ValueError('Checkpoint lacks model_state_dict')
         self.device = resolve_device(device)
-        model_kwargs = {}
-        if self.context_dim:
-            model_kwargs = {
-                'context_dim': self.context_dim,
-                'context_embedding_dim': self.context_embedding_dim,
-            }
-        self.model = classifier_type(
-            config_type(**config), num_classes=len(self.class_names), **model_kwargs
-        )
+        self.context_schema = state.get('context_schema') or None
+        model_options = {'context_dim': context_size(self.context_schema)} if self.context_schema else {}
+        self.model = classifier_type(config_type(**config), num_classes=len(self.class_names), **model_options)
         self.model.load_state_dict(state['model_state_dict'])
         self.model.to(self.device)
         self.model.eval()
+        self.material_quality_heads = load_material_quality_heads(self.model, state.get('material_quality_heads', {}))
         self.model_family = model_family
         self.framing_metadata = {}
         if model_family == 'LSTM-VAE':
             frame_size = config.get('frame_size', 1)
-            recurrent_steps = (self.input_length + frame_size - 1) // frame_size
-            self.framing_metadata = {
-                'lstm_frame_size': frame_size,
-                'recurrent_steps': recurrent_steps,
-                'lstm_frame_padding_frames': recurrent_steps * frame_size - self.input_length
-            }
-        self.label_metadata = {key: state[key] for key in ('label_semantics', 'synthetic_only') if key in state}
-
-    def load_context(self, path):
-        """Load one raw context object for the checkpoint's input contract."""
-        context_path = Path(path).expanduser().resolve()
-        if not context_path.is_file():
-            raise FileNotFoundError(f'CNC context JSON not found: {context_path}')
-        payload = json.loads(context_path.read_text(encoding='utf-8-sig'))
-        if not isinstance(payload, dict):
-            raise ValueError('CNC context JSON must contain one object')
-        if self.context_contract == 'rtsp_stream':
-            return payload
-        context = payload.get('context', payload)
-        # Playback metadata may wrap the actual context one level deeper.
-        if isinstance(context, dict) and isinstance(context.get('context'), dict):
-            context = context['context']
-        if not isinstance(context, dict):
-            raise ValueError('CNC context JSON must contain one object')
-        return context
-
-    def _prepare_context(self, context):
-        if self.context_dim == 0:
-            if context is not None:
-                raise ValueError('This audio-only checkpoint does not accept CNC context')
-            return None
-        if context is None:
-            raise ValueError('CNC context is required by this multimodal checkpoint')
-        if isinstance(context, dict):
-            values = (
-                self.context_normalizer.transform_metadata(context)
-                if self.context_contract == 'rtsp_stream'
-                else self.context_normalizer.transform_context(context)
-            )
-        else:
-            values = np.asarray(context, dtype=np.float32)
-            if values.shape != (self.context_dim,) or not np.isfinite(values).all():
-                raise ValueError(
-                    f'Normalized context must have shape ({self.context_dim},) and finite values'
-                )
-        return torch.from_numpy(np.ascontiguousarray(values, dtype=np.float32))[None].to(self.device)
+            recurrent_steps = (self.input_length+frame_size-1)//frame_size
+            self.framing_metadata = {'lstm_frame_size': frame_size, 'recurrent_steps': recurrent_steps,
+                                     'lstm_frame_padding_frames': recurrent_steps*frame_size-self.input_length}
+        self.label_metadata = {key: state[key] for key in ('label_semantics', 'synthetic_only', 'quality_target') if key in state}
 
     def predict_wav(self, path, context=None):
         wav_file = Path(path).expanduser().resolve()
         sample_rate, pcm = fourclass_data.read_wav(wav_file, expected_frames=self.valid_frames)
-        return {
-            **self.predict_pcm(pcm, sample_rate=sample_rate, context=context),
-            'wav_file': str(wav_file),
-        }
+        if context is None:
+            timeline = wav_context_timeline(self, wav_file)
+            if timeline is not None:
+                context = timeline.for_prediction_window(0., self.valid_frames / self.sample_rate)
+        return {**self.predict_pcm(pcm, sample_rate=sample_rate, context=context), 'wav_file': str(wav_file)}
 
     def predict_pcm(self, pcm, sample_rate=44100, context=None):
         """Classify one complete window of raw PCM counts from a file or stream."""
         if sample_rate != self.sample_rate:
             raise ValueError(f'Expected sample rate {self.sample_rate}, received {sample_rate}')
+        if context is not None and not isinstance(context, dict):
+            raise ValueError('CNC context must be an object')
+        if self.context_schema and context is None:
+            raise ValueError('This checkpoint requires a CNC context object for the PCM window.')
+        context_input = context_values(context)
+        material = context_input['part_material']
+        material_key = normalize_category(material)
+        material_display = 'Unknown' if material_key is None else MATERIAL_DISPLAY_NAMES.get(material_key, 'Unmapped material')
+        expert = self.material_quality_heads.get(material_key)
+        model_options = {'quality_head': expert} if expert is not None else {}
         prepared = fourclass_data.prepare_signal(
-            pcm,
-            self.normalizer,
-            self.input_length,
-            valid_frames=self.valid_frames,
+            pcm, self.normalizer, self.input_length, valid_frames=self.valid_frames,
         )
         tensor = torch.from_numpy(np.ascontiguousarray(prepared))[None].to(self.device)
-        context_tensor = self._prepare_context(context)
-        model_kwargs = {} if context_tensor is None else {'context': context_tensor}
         with torch.inference_mode():
-            logits = self.model(tensor, reconstruct=False, **model_kwargs)['logits']
+            if self.context_schema:
+                features = torch.from_numpy(encode_context(context, self.context_schema))[None].to(self.device)
+                model_options['context'] = features
+            output = self.model(tensor, reconstruct=False, **model_options)
+            logits = output['logits']
             if tuple(logits.shape) != (1, len(self.class_names)) or not torch.isfinite(logits).all():
                 raise RuntimeError('Classifier returned invalid class logits')
             probabilities = logits.softmax(dim=-1)[0].cpu().tolist()
         predicted = int(np.argmax(probabilities))
         return {
-            'task': 'classification',
-            'model_family': self.model_family,
+            'task': 'classification', 'model_family': self.model_family,
             'device': str(self.device),
             'checkpoint_file': str(self.checkpoint_file),
             'sample_rate': sample_rate, 'valid_frames': self.valid_frames,
-            'duration_seconds': self.valid_frames / sample_rate,
+            'duration_seconds': self.valid_frames/sample_rate,
             'model_input_length': self.input_length,
-            'padded_frames': self.input_length - self.valid_frames,
+            'padded_frames': self.input_length-self.valid_frames,
             'num_classes': len(self.class_names), 'class_names': self.class_names,
             'predicted_class_index': predicted, 'predicted_label': self.class_names[predicted],
+            'quality_label': self.class_names[predicted],
+            'part_material': material.strip() if material_key is not None else None,
+            'part_material_display': material_display,
+            'machining_context': {
+                'operation': display_name(context_input['operation'], OPERATION_DISPLAY_NAMES),
+                'strategy': display_name(context_input['strategy'], STRATEGY_DISPLAY_NAMES),
+                'tool_type': display_name(context_input['tool_type'], TOOL_DISPLAY_NAMES),
+                'tool_diameter_mm': context_input['tool_diameter_mm'],
+                'tool_flutes': context_input['tool_flutes'],
+                'feed_adjustment_percent': context_input['feed_adjustment_percent'],
+                'spindle_adjustment_percent': context_input['spindle_adjustment_percent'],
+                'feed_adjustment_status': context_input['feed_adjustment_status'],
+                'spindle_adjustment_status': context_input['spindle_adjustment_status'],
+            },
+            'quality_expert': f'material:{material_key}' if expert is not None else 'general',
+            'recommended_feed_band': None, 'recommended_spindle_band': None,
+            'recommended_feed_percent_range': None, 'recommended_spindle_percent_range': None,
+            'context_used': self.context_schema is not None,
+            'context_snapshot_available': bool(context),
             'confidence': probabilities[predicted], 'confidence_uncalibrated': True,
             'class_probabilities': dict(zip(self.class_names, probabilities)),
-            'normalizer_refitted': False,
-            'context_used_by_model': self.context_dim > 0,
-            'context_schema_version': (
-                self.context_normalizer.to_dict().get('context_schema_version',
-                                                      self.context_normalizer.to_dict().get('feature_schema_version'))
-                if self.context_normalizer is not None else None
-            ),
-            'context_contract': self.context_contract if self.context_dim else None,
-            'context_features': self.context_features if self.context_dim else [],
-            **self.framing_metadata, **self.label_metadata,
+            'normalizer_refitted': False, **self.framing_metadata, **self.label_metadata,
         }
 
 
@@ -200,12 +287,10 @@ FourClassPredictor = WavClassifier
 
 
 def run_prediction(StateClassifier, ModelConfig, model_family, argv=None):
-    parser = argparse.ArgumentParser(
-        description='Classify one complete five-second stereo PCM16 WAV using saved weights.')
+    parser = argparse.ArgumentParser(description='Classify one complete five-second stereo PCM16 WAV using saved weights.')
     parser.add_argument('--checkpoint', type=Path, required=True)
     parser.add_argument('--wav', type=Path, required=True)
-    parser.add_argument('--context', type=Path,
-                        help='JSON with one raw CNC context payload for multimodal CNN1D-VAE inference')
+    parser.add_argument('--context', type=Path, help='Context JSON on the same playback clock as the WAV')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--threads', type=int, default=2)
     parser.add_argument('--device', choices=('auto', 'cpu', 'cuda'), default='auto',
@@ -214,25 +299,23 @@ def run_prediction(StateClassifier, ModelConfig, model_family, argv=None):
     if args.threads < 1:
         parser.error('--threads must be positive')
     output = args.output.expanduser().resolve()
-    source_paths = [args.checkpoint.expanduser().resolve(), args.wav.expanduser().resolve()]
-    if args.context is not None:
-        source_paths.append(args.context.expanduser().resolve())
-    if output in source_paths:
+    if output in (args.checkpoint.expanduser().resolve(), args.wav.expanduser().resolve()):
         parser.error('Output JSON must not overwrite the checkpoint or WAV')
     torch.set_num_threads(args.threads)
     predictor = WavClassifier(args.checkpoint, model_family, StateClassifier, ModelConfig, device=args.device)
+    try:
+        timeline = wav_context_timeline(predictor, args.wav, args.context)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    if timeline is not None and output in timeline.source_files:
+        parser.error('Output JSON must not overwrite the input context')
+    context = timeline.for_prediction_window(0., predictor.valid_frames / predictor.sample_rate) if timeline else None
     print('Checkpoint loaded successfully.', flush=True)
-    context = predictor.load_context(args.context) if args.context is not None else None
     result = predictor.predict_wav(args.wav, context=context)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
     print('-' * 64, flush=True)
     print(f'Device: {predictor.device}', flush=True)
-    print(f"Predicted label: {result['predicted_label']}", flush=True)
-    print(f"Confidence (uncalibrated softmax): {result['confidence']:.6f}", flush=True)
-    for name, value in result['class_probabilities'].items():
-        print(f'{name}: {value:.6f}', flush=True)
-    if result.get('synthetic_only') is not True:
-        print('Class scores are uncalibrated.', flush=True)
+    print_quality_result(result, 0., result['duration_seconds'])
     print('-' * 64, flush=True)
     return 0

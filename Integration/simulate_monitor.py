@@ -23,7 +23,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from classification_streaming import StreamingClassifier
-from fourclass_prediction import WavClassifier
+from fourclass_prediction import WavClassifier, print_quality_result, wav_context_timeline
 
 
 TRANSPORT = 'local Python calls (no gRPC/C# connection)'
@@ -91,19 +91,23 @@ def request_summary(request, payload):
 class LocalAnalysisService:
     """A local AI-service boundary sharing one already-loaded classifier."""
 
-    def __init__(self, predictor):
+    def __init__(self, predictor, context_provider=None):
         if predictor.sample_rate != SAMPLE_RATE or predictor.valid_frames != WINDOW_FRAMES:
             raise ValueError('This demonstration requires a 44100 Hz, five-second classifier')
         self.predictor = predictor
+        self.context_provider = context_provider
 
     def analyze_segment(self, request, payload):
         pcm = decode_request(request, payload)
         if request['frame_count'] != self.predictor.valid_frames:
             raise ValueError('Segment requests require one complete five-second signal')
-        started = time.perf_counter()
-        prediction = self.predictor.predict_pcm(pcm, sample_rate=request['sample_rate'])
         start = request['first_frame']
         end = start+len(pcm)
+        context = {} if self.context_provider is None else {
+            'context': self.context_provider(start/SAMPLE_RATE, end/SAMPLE_RATE),
+        }
+        started = time.perf_counter()
+        prediction = self.predictor.predict_pcm(pcm, sample_rate=request['sample_rate'], **context)
         return {**prediction, 'response_kind': 'segment',
                 'request': request_summary(request, payload),
                 'start_frame': start, 'end_frame': end,
@@ -111,14 +115,14 @@ class LocalAnalysisService:
                 'inference_seconds': time.perf_counter()-started}
 
     def new_stream(self):
-        return LocalStreamSession(self.predictor)
+        return LocalStreamSession(self.predictor, context_provider=self.context_provider)
 
 
 class LocalStreamSession:
     """Validate one recording's ordered requests before using the existing buffer."""
 
-    def __init__(self, predictor):
-        self.stream = StreamingClassifier(predictor)
+    def __init__(self, predictor, context_provider=None):
+        self.stream = StreamingClassifier(predictor, context_provider=context_provider)
         self.next_sequence = 0
         self.next_frame = 0
         self.finished = False
@@ -163,9 +167,7 @@ def _print_request(kind, summary):
 
 
 def _print_result(result):
-    print(f"{result['response_kind'].title()} result [{result['start_s']:.3f}, {result['end_s']:.3f}) s: "
-          f"label={result['predicted_label']}; uncalibrated score={result['confidence']:.6f}", flush=True)
-    print('Probabilities: '+', '.join(f'{name}={value:.6f}' for name, value in result['class_probabilities'].items()), flush=True)
+    print_quality_result(result, result['start_s'], result['end_s'])
 
 
 class MonitorSimulator:
@@ -260,7 +262,7 @@ class MonitorSimulator:
 
 
 def run_simulation(model, checkpoint, wav_path, output_dir, mode='both', chunk_ms=20.,
-                   realtime=True, threads=2, *, engine_factory=None, display=True, device='auto'):
+                   realtime=True, threads=2, *, engine_factory=None, display=True, device='auto', context_path=None):
     if model not in FAMILIES or mode not in ('file', 'segment', 'stream', 'both'):
         raise ValueError('Unsupported model or simulation mode')
     if type(threads) is not int or threads < 1:
@@ -282,7 +284,8 @@ def run_simulation(model, checkpoint, wav_path, output_dir, mode='both', chunk_m
     load_started = time.perf_counter()
     engine = engine_factory(model, checkpoint) if engine_factory is not None else load_engine(model, checkpoint, device=device)
     load_seconds = time.perf_counter()-load_started
-    service = LocalAnalysisService(engine)
+    timeline = wav_context_timeline(engine, wav_path, context_path)
+    service = LocalAnalysisService(engine, context_provider=timeline.for_prediction_window if timeline is not None else None)
     monitor = MonitorSimulator(service, wav_path)
     output.mkdir(parents=True, exist_ok=True)
     responses_path = output/'responses.jsonl'
@@ -293,6 +296,9 @@ def run_simulation(model, checkpoint, wav_path, output_dir, mode='both', chunk_m
               'model': model, 'model_family': engine.model_family,
               'device': str(getattr(engine, 'device', 'cpu')),
               'checkpoint_file': str(checkpoint), 'source_wav': str(wav_path),
+              'context_file': str(timeline.source_path) if timeline is not None and timeline.source_path is not None else None,
+              'context_files': [str(path) for path in timeline.source_files] if timeline is not None else [],
+              'context_used': bool(getattr(engine, 'context_schema', None)),
               'source': info, 'mode': mode, 'model_load_count': 1, 'model_load_seconds': load_seconds,
               'normalizer_source': 'saved checkpoint', 'normalizer_refitted': False,
               'confidence_uncalibrated': True, 'synthetic_only': metadata.get('synthetic_only'),
@@ -362,8 +368,6 @@ def run_simulation(model, checkpoint, wav_path, output_dir, mode='both', chunk_m
             comparison = report['first_window_comparison']
             print(f"First file / stream window match: {comparison['matches']}; "
                   f"max probability difference={comparison['max_probability_difference']:.3g}", flush=True)
-        if metadata.get('synthetic_only') is not True:
-            print('Class scores are uncalibrated.', flush=True)
         print(f'Report: {report_path}', flush=True)
         print(f'Responses: {responses_path}', flush=True)
         print('-'*64, flush=True)
@@ -375,6 +379,7 @@ def main(argv=None):
     parser.add_argument('--model', choices=FAMILIES, required=True)
     parser.add_argument('--checkpoint', type=Path, required=True)
     parser.add_argument('--wav', type=Path, required=True)
+    parser.add_argument('--context', type=Path, help='Context JSON on the same playback clock as the WAV')
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--mode', choices=('infer', 'segment', 'stream', 'both'), default='infer',
                         help='infer: load saved weights and predict (default); segment/stream/both remain legacy input-mode aliases')
@@ -390,6 +395,8 @@ def main(argv=None):
         parser.error('Legacy --mode conflicts with --input-mode; use --mode infer to choose the input mode separately.')
     input_mode = args.input_mode or ('both' if args.mode == 'infer' else args.mode)
     device_options = {'device': args.device} if args.device is not None else {}
+    if args.context is not None:
+        device_options['context_path'] = args.context
     try:
         run_simulation(args.model, args.checkpoint, args.wav, args.output_dir,
                        mode=input_mode, chunk_ms=args.chunk_ms, realtime=args.realtime, threads=args.threads,

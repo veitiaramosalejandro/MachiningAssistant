@@ -18,7 +18,8 @@ import torch
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from Dataset.Preprocessing.fourclass_data import load_manifest, load_class_names, read_wav
+from Dataset.Preprocessing.fourclass_data import load_manifest, load_class_names, load_recorded_quality, read_wav
+from Dataset.Preprocessing.quality_context import context_for_recording
 from fourclass_prediction import WavClassifier
 from fourclass_training import classification_metrics, format_classification_metrics
 from training_support import atomic_json
@@ -35,19 +36,26 @@ def resolve_evaluation_data_dir(checkpoint, data_dir=None):
     return Path(saved).expanduser().resolve()
 
 
-def verify_test_set(engine, data_dir, output_dir, chunk_ms=20.):
+def verify_test_set(engine, data_dir, output_dir, chunk_ms=20., *, context_data_dir=None):
     """Use the current CSV targets; check the checkpoint's held-out sources."""
     from classification_streaming import StreamingClassifier
 
     checkpoint = torch.load(engine.checkpoint_file, map_location='cpu', weights_only=True)
     data_dir = resolve_evaluation_data_dir(checkpoint, data_dir)
     output_dir = Path(output_dir).expanduser().resolve()
-    names = list(load_class_names(data_dir))
+    training_state = checkpoint.get('training_state') or {}
+    settings = training_state.get('settings', {})
+    saved_csv = settings.get('csv')
+    quality_target = settings.get('quality_target', 'csv')
+    if quality_target == 'recorded':
+        names, samples = load_recorded_quality(data_dir, csv_path=saved_csv)
+    else:
+        names = list(load_class_names(data_dir))
+        samples = load_manifest(data_dir, csv_path=saved_csv)
     if engine.class_names != names:
-        raise ValueError('Dataset labels.json differs from checkpoint class names/order')
-    saved_csv = (checkpoint.get('training_state') or {}).get('settings', {}).get('csv')
-    rows = [row for row in load_manifest(data_dir, csv_path=saved_csv) if row['split'] == 'test']
-    saved = (checkpoint.get('training_state') or {}).get('data_identity', {}).get('ordered_samples')
+        raise ValueError('Dataset target classes differ from checkpoint class names/order')
+    rows = [row for row in samples if row['split'] == 'test']
+    saved = training_state.get('data_identity', {}).get('ordered_samples')
     if saved is None:
         raise ValueError('This test-set audit requires a checkpoint containing its training split identity')
     training_sources = {row['source_recording_id'] for row in saved if row['split'] == 'train'}
@@ -59,6 +67,25 @@ def verify_test_set(engine, data_dir, output_dir, chunk_ms=20.):
     saved_ids = sorted(tuple(row[key] for key in identity_fields) for row in saved if row['split'] == 'test')
     if current_ids != saved_ids:
         raise ValueError('Current test.csv does not match the saved experiment test identities and labels')
+    context_by_sample = {}
+    uses_context = bool(getattr(engine, 'context_schema', None))
+    if uses_context:
+        raw = Path(context_data_dir or settings.get('context_data_dir') or PROJECT_ROOT/'Dataset/Data').expanduser().resolve()
+        if not raw.is_dir():
+            raise ValueError(f'CNC context folder not found: {raw}. Set --context-data-dir to the original recordings root.')
+        saved_contexts = {row['sample_id']: row.get('context') for row in saved if row['split'] == 'test'}
+        timelines = {}
+        for row in rows:
+            recording = row['recording_id']
+            if Path(recording).name != recording or recording in ('.', '..'):
+                raise ValueError(f'Invalid context recording ID: {recording!r}')
+            if recording not in timelines:
+                timelines[recording] = context_for_recording(raw/recording)
+            context = timelines[recording].for_window(row['start_seconds'], row['end_seconds_exclusive'])
+            if saved_contexts[row['sample_id']] != context:
+                raise ValueError(f"{row['sample_id']}: CNC context differs from the saved experiment")
+            context_by_sample[row['sample_id']] = timelines[recording].for_prediction_window(
+                row['start_seconds'], row['end_seconds_exclusive'])
     if not np.isfinite(chunk_ms) or chunk_ms <= 0:
         raise ValueError('chunk_ms must be finite and positive')
     chunk_frames = max(1, round(engine.sample_rate * chunk_ms / 1000))
@@ -72,9 +99,11 @@ def verify_test_set(engine, data_dir, output_dir, chunk_ms=20.):
     with (output_dir/'stream_predictions.jsonl').open('w', encoding='utf-8') as stream_file:
         for index, row in enumerate(rows):
             path = data_dir/row['wav_file']
-            offline = engine.predict_wav(path)
+            context = context_by_sample.get(row['sample_id'])
+            offline = engine.predict_wav(path, context=context) if uses_context else engine.predict_wav(path)
             sample_rate, pcm = read_wav(path, expected_frames=engine.valid_frames)
-            stream = StreamingClassifier(engine)
+            provider = (lambda _start, _end, snapshot=context: snapshot) if context is not None else None
+            stream = StreamingClassifier(engine, context_provider=provider)
             emitted = []
             for start in range(0, len(pcm), chunk_frames):
                 emitted.extend(stream.push(pcm[start:start+chunk_frames], sample_rate=sample_rate))
@@ -112,6 +141,7 @@ def verify_test_set(engine, data_dir, output_dir, chunk_ms=20.):
         'device': str(engine.device),
         'checkpoint_file': str(engine.checkpoint_file), 'checkpoint_epoch': checkpoint_epoch,
         'data_dir': str(data_dir), 'split': 'test', 'class_names': names,
+        'quality_target': quality_target, 'context_used': uses_context,
         'csv_file': saved_csv,
         'test_source_groups': sorted(test_sources), 'training_source_overlap': [],
         'test_identity_matches_checkpoint': True, 'metrics': metrics,
@@ -138,6 +168,8 @@ def main(argv=None):
     parser.add_argument('--model', choices=['cnn', 'lstm'], required=True)
     parser.add_argument('--checkpoint', type=Path, required=True)
     parser.add_argument('--data-dir', type=Path, help='Default: the dataset saved in this checkpoint; explicit paths override it')
+    parser.add_argument('--context-data-dir', type=Path,
+                        help='Original recording folders for context. Defaults to the root saved in the checkpoint.')
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--chunk-ms', type=float, default=20.)
     parser.add_argument('--threads', type=int, default=2)
@@ -154,7 +186,7 @@ def main(argv=None):
     engine = WavClassifier(args.checkpoint, family, StateClassifier, ModelConfig, device=args.device)
     print('Checkpoint loaded successfully.', flush=True)
     print(f'Device: {engine.device}', flush=True)
-    result = verify_test_set(engine, args.data_dir, args.output_dir, args.chunk_ms)
+    result = verify_test_set(engine, args.data_dir, args.output_dir, args.chunk_ms, context_data_dir=args.context_data_dir)
     print('-'*64)
     print(f"Test {format_classification_metrics(result['metrics'])}")
     print(f"File/stream labels agree: {result['stream_equivalence']['all_labels_match']}")

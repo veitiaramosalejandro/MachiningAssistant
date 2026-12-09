@@ -1,4 +1,4 @@
-"""Build a four-class sine-injection dataset from complete original segments.
+"""Build a five-class sine-injection dataset from complete original segments.
 
 The reference RMS is fitted only on original training segments. Local random
 parameters use a stable source-window identity and do not depend on traversal
@@ -24,16 +24,17 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 from Dataset.Preprocessing.dataset_splits import SPLIT_NAMES, read_split_csv, write_split_csv
+from Dataset.Preprocessing.build_segments import ORIGINAL_LABEL, LABEL_ORIGIN
 
 
 DEFAULT_SOURCE = PROJECT_ROOT/'Dataset'/'Data'/'segments_5s'
 DEFAULT_OUTPUT = PROJECT_ROOT/'Dataset'/'Data'/'fourclass_5s'
 DEFAULT_CONFIG = Path(__file__).resolve().parent/'fourclass_config.json'
-LABELS =  ('excellent', 'good', 'sufficient', 'bad', 'very_bad', 'broken')
+LABELS = ('Non-conforming', 'Deficient', 'Conforming', 'Good', 'Excellent')
 ALL_SPLITS = (*SPLIT_NAMES, 'exclude')
 FIELDS = (
     'sample_id', 'base_sample_id', 'recording_id', 'source_recording_id', 'split',
-    'label', 'label_index', 'label_origin', 'synthetic_only', 'is_synthetic_signal',
+    'label', 'label_index', 'quality_level', 'label_origin', 'synthetic_only', 'is_synthetic_signal',
     'wav_file', 'base_wav', 'source_wav',
     'start_frame', 'end_frame_exclusive', 'start_seconds', 'end_seconds_exclusive',
     'duration_seconds', 'frame_count', 'sample_rate_hz', 'channels', 'bit_depth',
@@ -65,7 +66,7 @@ def _validated_config(config):
     if result.get('injection_channel') != 1:
         raise ValueError('This dataset injects only the right channel (index 1)')
     if tuple(result.get('labels', ())) != LABELS:
-        raise ValueError('Expected labels good, sufficient, bad, very_bad in that order')
+        raise ValueError('Expected labels Non-conforming, Deficient, Conforming, Good, Excellent in that order')
     duration = float(result['segment_seconds'])
     if not math.isfinite(duration) or duration <= 0:
         raise ValueError('segment_seconds must be finite and positive')
@@ -76,10 +77,10 @@ def _validated_config(config):
     if not math.isfinite(frequency) or not 0 < frequency < result['sample_rate']/2:
         raise ValueError('Sine frequency must be positive and below Nyquist')
     ratios = [float(value) for value in result['peak_amplitude_ratios']]
-    if len(ratios) != 4 or ratios[0] != 0 or any(not math.isfinite(value) for value in ratios):
-        raise ValueError('Four finite amplitude ratios are required, starting with zero for good')
-    if any(b <= a for a, b in zip(ratios, ratios[1:])):
-        raise ValueError('Amplitude ratios must increase strictly from good to very_bad')
+    if len(ratios) != len(LABELS) or ratios[-1] != 0 or any(not math.isfinite(value) or value < 0 for value in ratios):
+        raise ValueError('Five finite nonnegative amplitude ratios are required, ending with zero for Excellent')
+    if any(b >= a for a, b in zip(ratios, ratios[1:])):
+        raise ValueError('Amplitude ratios must decrease strictly from Non-conforming to Excellent')
     jitter = float(result['amplitude_jitter_fraction'])
     if not math.isfinite(jitter) or not 0 <= jitter < 1:
         raise ValueError('amplitude_jitter_fraction must be between zero and one')
@@ -148,7 +149,7 @@ def _write_csv(path, rows):
 
 
 def build_fourclass_dataset(source_dir, output_dir, config: dict):
-    """Write four real WAV variants for each complete original-good segment."""
+    """Write five WAV variants; retain the historical function name for callers."""
     source_dir = Path(source_dir).expanduser().resolve()
     output_dir = Path(output_dir).expanduser().resolve()
     if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):
@@ -176,8 +177,8 @@ def build_fourclass_dataset(source_dir, output_dir, config: dict):
         assignment = assigned.get(base['recording_id'])
         if assignment is None or any(base[key] != assignment[key] for key in ('source_recording_id', 'split')):
             raise ValueError(f'{base_id}: source/split does not match dataset_splits_used.csv')
-        if base.get('label') != 'good' or base.get('is_full_segment') is not True:
-            raise ValueError(f'{base_id}: input must be an unmodified complete good segment')
+        if base.get('label') != ORIGINAL_LABEL or base.get('is_full_segment') is not True:
+            raise ValueError(f'{base_id}: input must be an unmodified complete Excellent segment')
         if base['frame_count'] != frames or base['end_frame_exclusive']-base['start_frame'] != frames:
             raise ValueError(f'{base_id}: base length differs from the configured segment length')
         if not math.isclose(base['duration_seconds'], frames/rate, rel_tol=0, abs_tol=1e-9):
@@ -213,9 +214,10 @@ def build_fourclass_dataset(source_dir, output_dir, config: dict):
             _, pcm = _read_pcm(item['base_path'], frames, rate)
             phase, jitter = _random_parameters(item['base'], parameters)
             sine = np.sin(2*np.pi*parameters['sine_frequency_hz']*time_axis+phase)
-            for label, ratio in zip(LABELS[1:], ratios[1:]):
-                _injected_right(pcm[:, 1], ratio*reference_rms*jitter, sine,
-                                item['base']['base_sample_id'], label)
+            for label, ratio in zip(LABELS, ratios):
+                if label != ORIGINAL_LABEL:
+                    _injected_right(pcm[:, 1], ratio*reference_rms*jitter, sine,
+                                    item['base']['base_sample_id'], label)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     samples = []
@@ -228,7 +230,7 @@ def build_fourclass_dataset(source_dir, output_dir, config: dict):
         sine = np.sin(2*np.pi*parameters['sine_frequency_hz']*time_axis+phase)
         for label_index, (label, ratio) in enumerate(zip(LABELS, ratios)):
             amplitude = ratio*reference_rms*jitter
-            if label == 'good':
+            if label == ORIGINAL_LABEL:
                 payload = original_payload
                 right_changed = 0
             else:
@@ -247,15 +249,16 @@ def build_fourclass_dataset(source_dir, output_dir, config: dict):
             saved_payload, saved = _write_and_verify(output_dir/relative, payload, frames, rate)
             if not np.array_equal(saved[:, 0], original[:, 0]):
                 raise AssertionError(f'Left channel changed for {sample_id}')
-            if label == 'good' and saved_payload != original_payload:
-                raise AssertionError(f'Good PCM payload changed for {sample_id}')
+            if label == ORIGINAL_LABEL and saved_payload != original_payload:
+                raise AssertionError(f'Excellent PCM payload changed for {sample_id}')
             samples.append({
                 'sample_id': sample_id, 'base_sample_id': base['base_sample_id'],
                 'recording_id': base['recording_id'], 'source_recording_id': base['source_recording_id'],
                 'split': base['split'], 'label': label, 'label_index': label_index,
-                'label_origin': (base.get('label_origin', 'professor_convention_original_signal_is_good')
-                                 if label == 'good' else 'synthetic_sine_peak_amplitude_tier'),
-                'synthetic_only': True, 'is_synthetic_signal': label != 'good',
+                'quality_level': label_index+1,
+                'label_origin': (base.get('label_origin', LABEL_ORIGIN)
+                                 if label == ORIGINAL_LABEL else 'synthetic_sine_peak_amplitude_tier'),
+                'synthetic_only': True, 'is_synthetic_signal': label != ORIGINAL_LABEL,
                 'wav_file': relative.as_posix(), 'base_wav': _relative(item['base_path'], output_dir),
                 'source_wav': _relative(item['original_path'], output_dir),
                 'start_frame': base['start_frame'], 'end_frame_exclusive': base['end_frame_exclusive'],
@@ -275,8 +278,8 @@ def build_fourclass_dataset(source_dir, output_dir, config: dict):
             })
         if number % 50 == 0 or number == len(prepared):
             print(f'Generated {number}/{len(prepared)} base groups ({len(samples)} WAV files)', flush=True)
-    if len(samples) != len(bases)*4:
-        raise AssertionError('Each base must produce four variants')
+    if len(samples) != len(bases)*len(LABELS):
+        raise AssertionError('Each base must produce five variants')
     by_base = {}
     by_source = {}
     for row in samples:
@@ -309,7 +312,9 @@ def build_fourclass_dataset(source_dir, output_dir, config: dict):
         'observed_original_right_abs_max_pcm': max(abs(right_min), abs(right_max)),
         'maximum_possible_peak_amplitude_pcm': max_peak,
         'conservative_global_bound_safe': bool(conservative_safe),
-        'synthetic_only': True,
+        'synthetic_only': True, 'num_classes': len(LABELS),
+        'original_label': ORIGINAL_LABEL, 'original_label_index': LABELS.index(ORIGINAL_LABEL),
+        'quality_levels': {label: index+1 for index, label in enumerate(LABELS)},
     }
     _write_json(output_dir/'resolved_config.json', resolved)
     split_counts = {split: sum(row['split'] == split for row in samples) for split in ALL_SPLITS}
@@ -324,7 +329,10 @@ def build_fourclass_dataset(source_dir, output_dir, config: dict):
         'sample_rate_hz': rate, 'channels': 2, 'bit_depth': 16,
         'segment_seconds': frames/rate, 'segment_frames': frames,
         'base_sample_count': len(bases), 'sample_count': len(samples),
-        'original_good_count': len(bases), 'modified_signal_count': changed_signals,
+        'original_label': ORIGINAL_LABEL, 'original_sample_count': len(bases),
+        'original_excellent_count': len(bases), 'modified_signal_count': changed_signals,
+        'num_classes': len(LABELS), 'class_names': list(LABELS),
+        'quality_levels': {label: index+1 for index, label in enumerate(LABELS)},
         'split_counts': split_counts, 'label_counts': label_counts, 'split_label_counts': split_label_counts,
         'base_split_counts': {split: sum(row['split'] == split for row in bases) for split in ALL_SPLITS},
         'assignment_recording_count': len(assignments),
@@ -336,28 +344,30 @@ def build_fourclass_dataset(source_dir, output_dir, config: dict):
         'tails_generated': False, 'source_signal_duration_s': len(bases)*frames/rate,
         'generated_signal_duration_s': len(samples)*frames/rate,
         'synthetic_only': True,
-        'label_semantics': 'good retains the original waveform; sufficient/bad/very_bad are controlled synthetic sine-amplitude tiers, not observed machining-quality or fault grades.',
-        'original_annotation_policy': 'Original machine state, quality score, and event intervals are retained under original_* fields; quality=3 is not a four-class severity label.',
+        'label_semantics': 'Excellent retains the original waveform by user convention; Good, Conforming, Deficient and Non-conforming add progressively stronger synthetic sine interference. These five labels are synthetic quality tiers, not measured machining-quality or fault grades.',
+        'original_annotation_policy': 'Original machine state, quality score, and event intervals are retained under original_* fields. quality_level is the generated 1-5 class ordinal; original_quality_score is a separate manual annotation and does not determine it.',
         'parameter_status': parameters.get('parameter_status'),
         'verification': {'active_source_groups_disjoint': True, 'variants_stay_in_base_split': True,
                          'unique_base_sample_ids': True, 'unique_generated_sample_ids': True,
-                         'good_pcm_identical_to_base': True, 'left_channel_identical_for_all_variants': True,
+                         'original_pcm_identical_to_base': True, 'left_channel_identical_for_all_variants': True,
                          'every_saved_pcm_matches_generated_values': True, 'pcm16_overflow_count': 0,
                          'automatic_clipping_applied': False, 'reference_fitted_only_on_train': True},
     }
     _write_json(output_dir/'dataset_summary.json', summary)
-    text = f'''Four-class synthetic signal dataset
+    text = f'''Five-class synthetic signal dataset
 ===================================
 
 {len(bases)} complete original base segments produce {len(samples)} real WAV files.
 Format: {rate} Hz, stereo PCM16, {frames} frames ({frames/rate:g} seconds) per file.
 No partial tails are included. Original recordings and base segments are unchanged.
 
-Labels: 0=good, 1=sufficient, 2=bad, 3=very_bad.
-good is copied without changing PCM bytes. The other three labels indicate artificial
+Internal label_index: 0=Non-conforming, 1=Deficient, 2=Conforming, 3=Good, 4=Excellent.
+External quality_level: 1=Non-conforming, 2=Deficient, 3=Conforming, 4=Good, 5=Excellent.
+Excellent is copied without changing PCM bytes. The other four labels indicate artificial
 sine-amplitude tiers, not independently measured machining quality or physical faults.
-The whole four-class benchmark is marked synthetic_only=true; is_synthetic_signal=false
-identifies the unchanged good baseline. Original event annotations remain in original_* fields.
+The whole five-class benchmark is marked synthetic_only=true; is_synthetic_signal=false
+identifies the unchanged Excellent baseline. Original event annotations remain in original_* fields;
+the manual original_quality_score is separate from generated quality_level.
 
 Generation
 ----------
@@ -365,7 +375,7 @@ Only right channel index 1 receives a {parameters['sine_frequency_hz']:g} Hz sin
 Reference RMS = {reference_rms:.15g} PCM, fitted as the median of per-segment raw right-channel
 RMS over {len(reference_samples)} training base segments. Validation and test signals do not
 enter this fit. Peak ratios: {ratios}. Shared amplitude jitter: +/-{parameters['amplitude_jitter_fraction']*100:g}%.
-Each base's three injected variants use the same random phase and jitter multiplier;
+Each base's four injected variants use the same random phase and jitter multiplier;
 only the amplitude ratio changes. Seed {parameters['seed']} is combined with UTF-8 bytes of
 [recording_id,start_frame,end_frame_exclusive] using NumPy SeedSequence, independent of
 split names, Python process hashes, and traversal order.

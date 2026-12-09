@@ -63,6 +63,9 @@ def read_rows(path):
 
 def verify_version(summary, paths, counts):
     assert summary['status'] == 'prepared'
+    names = ['Non-conforming', 'Deficient', 'Conforming', 'Good', 'Excellent']
+    assert summary['label_mode'] == 'synthetic_5class' and summary['num_classes'] == 5
+    assert summary['class_names'] == names and summary['original_label'] == 'Excellent'
     active = Path(summary['data_dir']).resolve()
     assert active == resolve_dataset_dir(pointer_path=paths['pointer_path'])
     assert active == resolve_dataset_dir()
@@ -71,10 +74,13 @@ def verify_version(summary, paths, counts):
     assert active.parent.parent == paths['versions_dir']
     assert (active.parent/'segments_5s'/'segments.json').is_file()
     samples = json.loads((active/'samples.json').read_text())
+    assert json.loads((active/'labels.json').read_text()) == {str(index): name for index, name in enumerate(names)}
     assert len(samples) == sum(counts.values())
     for split, count in counts.items():
         assert len(read_rows(active/f'{split}.csv')) == count
     for sample in samples:
+        assert sample['label'] == names[sample['label_index']]
+        assert sample['quality_level'] == sample['label_index'] + 1
         with wave.open(str(active/sample['wav_file']), 'rb') as wav:
             assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth(), wav.getnframes()) == (44100, 2, 2, 220500)
     return active
@@ -82,18 +88,18 @@ def verify_version(summary, paths, counts):
 
 def test_new_source_build_updates_default_resolver_without_changing_old_assignments(preparation_paths):
     paths = preparation_paths
-    first = verify_version(prepare(paths), paths, {'train': 4, 'val': 4, 'test': 4})
+    first = verify_version(prepare(paths), paths, {'train': 5, 'val': 5, 'test': 5})
     old_splits = {row['recording_id']: row for row in read_split_csv(paths['split_csv'])}
     first_samples = (first/'samples.json').read_bytes()
     first_pointer = paths['pointer_path'].read_bytes()
     write_raw(paths['data_dir'], 'new source')
-    second = verify_version(prepare(paths), paths, {'train': 8, 'val': 4, 'test': 4})
+    second = verify_version(prepare(paths), paths, {'train': 10, 'val': 5, 'test': 5})
     current = {row['recording_id']: row for row in read_split_csv(paths['split_csv'])}
     assert all(current[key] == value for key, value in old_splits.items())
     assert current['new source'] == {'recording_id': 'new source', 'source_recording_id': 'new source', 'split': 'train'}
     assert second != first and paths['pointer_path'].read_bytes() != first_pointer
     assert (first/'samples.json').read_bytes() == first_samples
-    assert len(list(first.rglob('*.wav'))) == 12
+    assert len(list(first.rglob('*.wav'))) == 15
     # Explicit older directories stay usable; the implicit resolver changes.
     assert resolve_dataset_dir(first, pointer_path=paths['pointer_path']) == first
 
@@ -102,7 +108,7 @@ def test_new_clip_inherits_existing_source_split_instead_of_default_train(prepar
     paths = preparation_paths
     prepare(paths)
     write_raw(paths['data_dir'], 'another val clip', source_id='val source')
-    verify_version(prepare(paths), paths, {'train': 4, 'val': 8, 'test': 4})
+    verify_version(prepare(paths), paths, {'train': 5, 'val': 10, 'test': 5})
     row = next(row for row in read_split_csv(paths['split_csv']) if row['recording_id'] == 'another val clip')
     assert row['source_recording_id'] == 'val source' and row['split'] == 'val'
 
@@ -110,7 +116,7 @@ def test_new_clip_inherits_existing_source_split_instead_of_default_train(prepar
 def test_unchanged_is_noop_and_generated_directories_are_not_raw_inputs(preparation_paths):
     paths = preparation_paths
     write_raw(paths['data_dir']/'segments_5s'/'train', 'nested not raw')
-    first = verify_version(prepare(paths), paths, {'train': 4, 'val': 4, 'test': 4})
+    first = verify_version(prepare(paths), paths, {'train': 5, 'val': 5, 'test': 5})
     pointer = paths['pointer_path'].read_bytes()
     splits = paths['split_csv'].read_bytes()
     versions = set(paths['versions_dir'].iterdir())
@@ -140,7 +146,7 @@ def test_dry_run_writes_nothing_even_when_new_raw_source_is_found(preparation_pa
 @pytest.mark.parametrize('bad_input', ['wrong_format', 'synthesis_overflow'])
 def test_bad_input_does_not_replace_published_pointer_or_master_csv(preparation_paths, bad_input):
     paths = preparation_paths
-    active = verify_version(prepare(paths), paths, {'train': 4, 'val': 4, 'test': 4})
+    active = verify_version(prepare(paths), paths, {'train': 5, 'val': 5, 'test': 5})
     pointer, splits = paths['pointer_path'].read_bytes(), paths['split_csv'].read_bytes()
     original = (active/'samples.json').read_bytes()
     if bad_input == 'wrong_format':
@@ -169,19 +175,21 @@ def swap_first_training_targets(active):
 
 def test_manual_csv_targets_survive_new_source_build(preparation_paths):
     paths = preparation_paths
-    first = verify_version(prepare(paths), paths, {'train': 4, 'val': 4, 'test': 4})
+    first = verify_version(prepare(paths), paths, {'train': 5, 'val': 5, 'test': 5})
     overrides = swap_first_training_targets(first)
     old_csv = (first/'train.csv').read_bytes()
     write_raw(paths['data_dir'], 'new source')
-    second = verify_version(prepare(paths), paths, {'train': 8, 'val': 4, 'test': 4})
+    second = verify_version(prepare(paths), paths, {'train': 10, 'val': 5, 'test': 5})
     current = {row['sample_id']: (row['label'], row['label_index']) for row in read_rows(second/'train.csv')}
     assert all(current[key] == value for key, value in overrides.items())
+    assert all(int(row['quality_level']) == int(row['label_index']) + 1
+               for row in read_rows(second/'train.csv'))
     assert (first/'train.csv').read_bytes() == old_csv
 
 
 def test_manual_target_is_not_silently_carried_to_changed_base_pcm(preparation_paths):
     paths = preparation_paths
-    active = verify_version(prepare(paths), paths, {'train': 4, 'val': 4, 'test': 4})
+    active = verify_version(prepare(paths), paths, {'train': 5, 'val': 5, 'test': 5})
     swap_first_training_targets(active)
     pointer, splits = paths['pointer_path'].read_bytes(), paths['split_csv'].read_bytes()
     write_raw(paths['data_dir'], 'train source', amplitude=11)
@@ -193,9 +201,9 @@ def test_manual_target_is_not_silently_carried_to_changed_base_pcm(preparation_p
 
 def test_noncanonical_active_class_names_are_not_reset(preparation_paths):
     paths = preparation_paths
-    active = verify_version(prepare(paths), paths, {'train': 4, 'val': 4, 'test': 4})
+    active = verify_version(prepare(paths), paths, {'train': 5, 'val': 5, 'test': 5})
     names = json.loads((active/'labels.json').read_text())
-    names['0'] = 'manually renamed good'
+    names['0'] = 'manually renamed class'
     (active/'labels.json').write_text(json.dumps(names))
     pointer, splits = paths['pointer_path'].read_bytes(), paths['split_csv'].read_bytes()
     with pytest.raises((ValueError, RuntimeError)):
@@ -207,14 +215,14 @@ def test_noncanonical_active_class_names_are_not_reset(preparation_paths):
 
 def test_force_builds_a_new_version_without_overwriting_the_previous_one(preparation_paths):
     paths = preparation_paths
-    first = verify_version(prepare(paths), paths, {'train': 4, 'val': 4, 'test': 4})
-    second = verify_version(prepare(paths, force=True), paths, {'train': 4, 'val': 4, 'test': 4})
+    first = verify_version(prepare(paths), paths, {'train': 5, 'val': 5, 'test': 5})
+    second = verify_version(prepare(paths, force=True), paths, {'train': 5, 'val': 5, 'test': 5})
     assert second != first and first.is_dir()
 
 
 def test_pointer_publication_failure_restores_master_csv_and_old_pointer(preparation_paths, monkeypatch):
     paths = preparation_paths
-    active = verify_version(prepare(paths), paths, {'train': 4, 'val': 4, 'test': 4})
+    active = verify_version(prepare(paths), paths, {'train': 5, 'val': 5, 'test': 5})
     pointer_before = paths['pointer_path'].read_bytes()
     splits_before = paths['split_csv'].read_bytes()
     samples_before = (active/'samples.json').read_bytes()

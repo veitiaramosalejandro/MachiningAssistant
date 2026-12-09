@@ -1,10 +1,11 @@
-"""Train a model or run inference on a complete WAV or simulated real-time stream."""
+"""Train a model or run inference on a WAV, WAV replay, or live RTSP audio."""
 from __future__ import annotations
 
 import argparse
 from datetime import datetime
 import math
 from pathlib import Path
+import re
 import subprocess
 import sys
 from zoneinfo import ZoneInfo
@@ -39,6 +40,12 @@ def run_command(command: list[str], model_directory: str) -> int:
     return result.returncode
 
 
+def run_multi_rtsp(arguments: list[str]) -> int:
+    # Let the supervisor handle Ctrl+C and close every recording before returning.
+    from Integration.rtsp_multi import main as multi_main
+    return multi_main(arguments)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -51,8 +58,11 @@ def main(argv: list[str] | None = None) -> int:
             "  python main.py --mode train --task classification --model cnn --epochs 200\n"
             "  python main.py --mode train --task classification --model lstm --epochs 200\n"
             "  python main.py --mode train --task classification --model lstm --csv /path/to/samples.csv --epochs 20\n"
+            "  python main.py --mode train --task classification --model both --with-context --quality-target recorded\n"
             "  python main.py --mode infer --input-mode file --model cnn --checkpoint /path/to/best.pt --wav /path/to/recording.wav\n"
             "  python main.py --mode infer --input-mode stream --model lstm --checkpoint /path/to/best.pt --wav /path/to/recording.wav\n"
+            "  python main.py --mode infer --input-mode rtsp --model cnn --checkpoint /path/to/best.pt --rtsp-url rtsp://HOST:8554/audio\n"
+            "  python main.py --mode infer --input-mode rtsp --rtsp-config Integration/rtsp_streams.example.json\n"
             "  python main.py --mode train --model cnn --epochs 3\n"
             "  python main.py --mode train --model both --epochs 3\n"
             "  python main.py --mode train --model cnn --epochs 200 --eval-every 20\n"
@@ -65,22 +75,42 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--mode", choices=["train", "infer", "predict", "stream"], default="train",
                         help="train: fit weights (default); infer: predict with file or stream input; predict/stream: legacy commands")
-    parser.add_argument("--input-mode", choices=["file", "stream"],
-                        help="Infer only: file processes all complete WAV windows without pacing (default); stream simulates real-time input")
-    parser.add_argument("--model", type=str.lower, choices=["cnn", "lstm", "both"], required=True,
-                        help="Model to use; both runs CNN and then LSTM in training mode")
+    parser.add_argument("--input-mode", choices=["file", "stream", "rtsp"],
+                        help="Infer only: file processes a WAV (default); stream replays a WAV; rtsp receives live network audio")
+    parser.add_argument("--model", type=str.lower,
+                        help="RTSP: registered model name or config defaults; other workflows: cnn, lstm, or both (training only)")
+    parser.add_argument("--model-plugin", type=Path, action='append',
+                        help="RTSP only: repeat to load local Python model adapters")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"],
                         help="Default auto: probe CUDA and use it when usable, otherwise CPU; optionally force cpu or cuda")
     parser.add_argument("--task", choices=list(WORKFLOWS),
                         help="Default: classification for infer, reconstruction otherwise. classification: 5-second WAV classes; fourclass: alias; reconstruction: WAV VAE; msm: MSM classification")
-    parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "runs",
-                        help="Output root; training uses train/<timestamp>/<task>/<model>; classification infer uses inference/<timestamp>/classification/<model>/<input-mode>")
+    parser.add_argument("--output-dir", type=Path,
+                        help="Output root: live RTSP defaults to RTSP_Recordings; named/multiple streams use <timestamp>/multi_stream")
     parser.add_argument("--resume", type=Path,
                         help="Train only: resume one model from a checkpoint into a new timestamped directory")
     parser.add_argument("--checkpoint", type=Path,
                         help="Inference: checkpoint matching the selected model and task")
     parser.add_argument("--wav", type=Path,
                         help="Inference: 44.1 kHz stereo PCM16 WAV to process")
+    parser.add_argument("--context", type=Path,
+                        help="WAV classification: CNC context JSON on the WAV timeline, or a static context")
+    parser.add_argument("--with-context", action=argparse.BooleanOptionalAction, default=None,
+                        help="Classification training: combine the waveform with machining context")
+    parser.add_argument("--context-data-dir", type=Path,
+                        help="Classification training: context root indexed by recording_id (default Dataset/Data)")
+    parser.add_argument("--quality-target", choices=('csv', 'recorded'),
+                        help="Classification training: use CSV class labels or recorded scores in segments.csv")
+    parser.add_argument("--rtsp-url", action='append',
+                        help="RTSP inference: repeat this option to run multiple stream addresses concurrently")
+    parser.add_argument("--rtsp-config", type=Path,
+                        help="RTSP inference: JSON file containing named streams; use instead of --rtsp-url")
+    parser.add_argument("--duration", type=float,
+                        help="RTSP only: process this many seconds of decoded audio; omit to run until Ctrl+C")
+    parser.add_argument("--timeout", type=float,
+                        help="RTSP only: stop after this many seconds without decoded audio (default 10)")
+    parser.add_argument("--ffmpeg",
+                        help="RTSP only: FFmpeg executable name or path (default ffmpeg)")
     parser.add_argument("--output", type=Path,
                         help="Legacy prediction/reconstruction: exact output JSON/JSONL path; classification infer uses --output-dir")
     parser.add_argument("--max-windows", type=int,
@@ -107,19 +137,96 @@ def main(argv: list[str] | None = None) -> int:
         args.task = "classification"
     if infer_requested:
         args.input_mode = args.input_mode or 'file'
-        args.mode = 'stream' if args.input_mode == 'stream' else 'predict'
+        args.mode = 'stream' if args.input_mode in ('stream', 'rtsp') else 'predict'
+    rtsp_requested = infer_requested and args.input_mode == 'rtsp'
+    if not rtsp_requested and args.model not in (*MODEL_DIRECTORIES, 'both'):
+        parser.error('--model is required and must be cnn, lstm, or both for this workflow.')
+    if rtsp_requested and args.model is not None and not re.fullmatch(r'[a-z][a-z0-9_-]*', args.model):
+        parser.error('--model must be a registered name using English letters, numbers, _ or -.')
     if extra_arguments and extra_arguments[0] == "--":
         extra_arguments = extra_arguments[1:]
     reserved = {"--mode", "--input-mode", "--model", "--device", "--task", "--output", "--output-dir", "--checkpoint", "--wav", "--max-windows",
-                "--chunk-ms", "--report", "--reference-json", "--resume", "--realtime", "--no-realtime"}
+                "--chunk-ms", "--report", "--reference-json", "--resume", "--realtime", "--no-realtime",
+                "--rtsp-url", "--rtsp-config", "--model-plugin", "--duration", "--timeout", "--ffmpeg",
+                "--context", "--with-context", "--no-with-context", "--context-data-dir", "--quality-target"}
     if any(value.split("=", 1)[0] in reserved for value in extra_arguments):
         parser.error("Place mode, model, checkpoint, WAV, and output options before the -- separator.")
     if args.device is not None:
         extra_arguments.extend(['--device', args.device])
+    if any(value is not None for value in (args.with_context, args.context_data_dir, args.quality_target)):
+        if args.mode != 'train' or args.task != 'classification':
+            parser.error('--with-context, --context-data-dir and --quality-target require classification training.')
+        if args.with_context is not None:
+            extra_arguments.append('--with-context' if args.with_context else '--no-with-context')
+        if args.context_data_dir is not None:
+            extra_arguments.extend(['--context-data-dir', str(project_path(args.context_data_dir))])
+        if args.quality_target is not None:
+            extra_arguments.extend(['--quality-target', args.quality_target])
+    if args.context is not None:
+        if args.mode == 'train' or args.task != 'classification' or rtsp_requested:
+            parser.error('--context is for WAV classification. For training use --with-context and --context-data-dir.')
+        context = project_path(args.context)
+        if not context.is_file():
+            parser.error(f'Context JSON file not found: {context}')
+        extra_arguments.extend(['--context', str(context)])
 
-    output_root = project_path(args.output_dir)
+    output_root = project_path(args.output_dir) if args.output_dir is not None else (
+        PROJECT_ROOT / ('RTSP_Recordings' if rtsp_requested else 'runs'))
     if args.mode != 'train' and args.resume is not None:
         parser.error('--resume requires --mode train.')
+    if rtsp_requested:
+        if args.model == 'both' or args.task not in ('classification', 'reconstruction'):
+            parser.error('Each RTSP stream uses one registered model and classification or reconstruction.')
+        if args.rtsp_url and args.rtsp_config is not None:
+            parser.error('Choose repeated --rtsp-url options or --rtsp-config, not both.')
+        if not args.rtsp_url and args.rtsp_config is None:
+            parser.error('RTSP inference requires --rtsp-url or --rtsp-config.')
+        if args.rtsp_config is None and (args.checkpoint is None or args.model is None):
+            parser.error('--rtsp-url requires --model and --checkpoint; named configs can set them per stream.')
+        if any(value is not None for value in (args.wav, args.output, args.report,
+                                               args.reference_json, args.realtime, args.max_windows)):
+            parser.error('RTSP uses --rtsp-url, --duration and --output-dir; omit WAV/replay/output-file options.')
+        for name, value in (('--duration', args.duration), ('--timeout', args.timeout), ('--chunk-ms', args.chunk_ms)):
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                parser.error(f'{name} must be a finite positive number.')
+        checkpoint = project_path(args.checkpoint) if args.checkpoint is not None else None
+        if checkpoint is not None and not checkpoint.is_file():
+            parser.error(f'Checkpoint file not found: {checkpoint}')
+        config = project_path(args.rtsp_config) if args.rtsp_config is not None else None
+        if config is not None and not config.is_file():
+            parser.error(f'RTSP config file not found: {config}')
+        urls = args.rtsp_url or []
+        multi_stream = config is not None or len(urls) > 1
+        stamp = datetime.now(ZoneInfo('Europe/Lisbon')).strftime('%Y-%m-%d_%H-%M-%S_%f')
+        output = output_root / stamp / 'multi_stream' if multi_stream else output_root / stamp / args.task / args.model
+        runner_arguments = [*extra_arguments, '--task', args.task, '--output-dir', str(output)]
+        if args.model is not None:
+            runner_arguments.extend(['--model', args.model])
+        if checkpoint is not None:
+            runner_arguments.extend(['--checkpoint', str(checkpoint)])
+        for plugin in args.model_plugin or []:
+            path = project_path(plugin)
+            if not path.is_file():
+                parser.error(f'Model plugin file not found: {path}')
+            runner_arguments.extend(['--model-plugin', str(path)])
+        if config is not None:
+            runner_arguments.extend(['--config', str(config)])
+        else:
+            for url in urls:
+                runner_arguments.extend(['--url', url])
+        for name, value in (('--duration', args.duration), ('--timeout', args.timeout),
+                            ('--chunk-ms', args.chunk_ms), ('--ffmpeg', args.ffmpeg)):
+            if value is not None:
+                runner_arguments.extend([name, str(value)])
+        if checkpoint is not None:
+            print(f'Checkpoint: {checkpoint}', flush=True)
+        print(f'Output: {output}', flush=True)
+        if multi_stream:
+            return run_multi_rtsp(runner_arguments)
+        command = [sys.executable, str(PROJECT_ROOT / 'Integration' / 'rtsp_infer.py'), *runner_arguments]
+        return run_command(command, MODEL_DIRECTORIES.get(args.model, args.model))
+    if any(value is not None for value in (args.rtsp_url, args.rtsp_config, args.model_plugin, args.duration, args.timeout, args.ffmpeg)):
+        parser.error('RTSP addresses, configs, model plugins, duration, timeout and FFmpeg require --mode infer --input-mode rtsp.')
     if args.mode != "stream" and any(value is not None for value in (args.chunk_ms, args.report, args.reference_json, args.realtime)):
         parser.error("--chunk-ms, --report, --reference-json, and --realtime/--no-realtime require --mode infer --input-mode stream (or legacy --mode stream).")
     if args.mode in ("predict", "stream"):

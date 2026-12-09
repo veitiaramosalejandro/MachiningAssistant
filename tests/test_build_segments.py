@@ -12,7 +12,7 @@ import pytest
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
-from Dataset.Preprocessing.build_segments import build_dataset_segments
+from Dataset.Preprocessing.build_segments import ORIGINAL_LABEL, LABEL_ORIGIN, build_dataset_segments
 from Dataset.Preprocessing.dataset_splits import write_split_csv
 
 
@@ -110,7 +110,9 @@ def test_real_five_second_segments_and_tails_restore_every_pcm_byte(tmp_path):
         assert row['frame_count'] == five_seconds
         assert row['duration_seconds'] == 5.0
         assert row['end_frame_exclusive'] - row['start_frame'] == five_seconds
-        assert row['label'] == 'good'
+        assert row['label'] == ORIGINAL_LABEL == 'Excellent'
+        assert row['quality_level'] == 5 and row['label_origin'] == LABEL_ORIGIN
+        assert row['synthetic_only'] is True and row['is_synthetic_signal'] is False
         assert row['machine_state'] is None and row['quality_score'] is None
         assert row['machine_state_status'] == row['quality_status'] == 'unannotated'
         path = Path(row['wav_file'])
@@ -118,6 +120,7 @@ def test_real_five_second_segments_and_tails_restore_every_pcm_byte(tmp_path):
         assert path.parts[:2] == (row['split'], row['recording_id'])
     for row in tails:
         assert row['is_full_segment'] is False
+        assert row['label'] == 'Excellent' and row['quality_level'] == 5
         assert 0 < row['frame_count'] < five_seconds
         assert Path(row['wav_file']).parts[:3] == ('tails', row['split'], row['recording_id'])
 
@@ -154,6 +157,10 @@ def test_real_five_second_segments_and_tails_restore_every_pcm_byte(tmp_path):
     assert summary['source_frame_count'] == sum(frames for _, _, frames in specs)
     assert summary['full_duration_s'] == pytest.approx(25)
     assert summary['tail_duration_s'] == pytest.approx(128/FS)
+    assert summary['label_counts'] == {'Excellent': 5}
+    assert summary['tail_label_counts'] == {'Excellent': 3}
+    assert summary['only_original_excellent'] is True
+    assert summary['synthetic_classes_not_generated'] == ['Non-conforming', 'Deficient', 'Conforming', 'Good']
 
 
 def test_events_inherit_at_window_start_and_preserve_internal_boundary_times(tmp_path):
@@ -186,6 +193,7 @@ def test_events_inherit_at_window_start_and_preserve_internal_boundary_times(tmp
         assert row['machine_state'] == 'machining'
         assert row['machine_state_status'] == 'annotated_constant'
     assert all(row['quality_score'] == 3 and row['quality_status'] == 'annotated_constant' for row in clip_rows)
+    assert all(row['quality_level'] == 5 and row['label'] == 'Excellent' for row in clip_rows)
     tail = next(row for row in read_json(output/'tails.json') if row['recording_id'] == 'clip')
     assert tail['machine_state'] == 'machining' and tail['quality_score'] == 3
     csv_row = next(row for row in read_csv(output/'train.csv') if int(row['start_frame']) == 441)

@@ -89,13 +89,18 @@ class TinyClassifier(torch.nn.Module):
         self.calls = 0
         self.first_normalized_values = []
 
-    def forward(self, signal, reconstruct=True):
+    @property
+    def quality_head(self):
+        return self.head
+
+    def forward(self, signal, reconstruct=True, *, quality_head=None):
         assert not reconstruct and not self.training and not torch.is_grad_enabled()
         assert signal.shape == (1, 220544, 2)
         assert torch.count_nonzero(signal[:, demo.WINDOW_FRAMES:]) == 0
         self.calls += 1
         self.first_normalized_values.append(signal[0, 0].tolist())
-        return {'logits': self.head(signal[:, :demo.WINDOW_FRAMES].mean(dim=1))}
+        head = self.head if quality_head is None else quality_head
+        return {'logits': head(signal[:, :demo.WINDOW_FRAMES].mean(dim=1))}
 
 
 def test_both_reuses_one_loaded_predictor_and_matches_first_window(tmp_path, capsys):
@@ -149,6 +154,75 @@ def test_both_reuses_one_loaded_predictor_and_matches_first_window(tmp_path, cap
     console = capsys.readouterr().out
     assert 'Transport: local Python calls (no gRPC/C# connection)' in console
     assert 'Mode: infer; Input: both' in console
+
+
+@pytest.mark.parametrize('has_specialist', [False, True])
+def test_file_and_stream_route_each_aligned_window_by_material(tmp_path, has_specialist):
+    config = TinyConfig(220544)
+    tiny = TinyClassifier(config, 2)
+    specialist = torch.nn.Linear(2, 2)
+    with torch.no_grad():
+        tiny.head.weight.zero_()
+        tiny.head.bias.copy_(torch.tensor([2., -2.]))
+        specialist.weight.zero_()
+        specialist.bias.copy_(torch.tensor([-2., 2.]))
+    checkpoint = tmp_path/'fixture.pt'
+    payload = {'task': 'classification', 'model_family': 'CNN1D-VAE', 'sample_rate': 44100,
+               'valid_frames': demo.WINDOW_FRAMES, 'model_config': asdict(config),
+               'class_names': ['quiet', 'changed'], 'num_classes': 2,
+               'normalizer': {'mean_pcm': [0., 0.], 'scale_pcm': [1., 1.]},
+               'model_state_dict': tiny.state_dict()}
+    if has_specialist:
+        payload['material_quality_heads'] = {'AC\u0327O   INOX': specialist.state_dict()}
+    torch.save(payload, checkpoint)
+    wav = tmp_path/'audio_000000.wav'
+    save_wav(wav, np.zeros((2*demo.WINDOW_FRAMES, 2)))
+    (tmp_path/'contexts.json').write_text(json.dumps({
+        'time_reference': 'wav_seconds',
+        'contexts': [
+            {'timestamp_seconds': 0, 'context': {
+                'PartMaterial': 'Aço inox',
+                'Operation': 'Desbaste dos locks em vortex - abertura de caixa',
+                'Strategy': 'Vortex',
+                'Tool': {'Type': 'Freza de topo', 'DiameterMm': 12, 'Flutes': 5},
+                'Parameters': {'FeedRate': {'AdjustmentPercent': 60.6153},
+                               'SpindleSpeed': {'AdjustmentPercent': 110}},
+            }},
+            {'timestamp_seconds': 5, 'context': {'PartMaterial': 'Aço 2316'}},
+        ],
+    }))
+
+    def factory(_, path):
+        return WavClassifier(path, 'CNN1D-VAE', TinyClassifier, TinyConfig, device='cpu')
+
+    output = tmp_path/'out'
+    demo.run_simulation('cnn', checkpoint, wav, output, mode='both', realtime=False,
+                        threads=1, engine_factory=factory, display=False)
+    rows = [json.loads(line) for line in (output/'responses.jsonl').read_text().splitlines()]
+    for inference_mode in ('file', 'stream'):
+        windows = [row for row in rows if row['response_kind'] == inference_mode]
+        assert [row['part_material'] for row in windows] == ['Aço inox', 'Aço 2316']
+        assert [row['part_material_display'] for row in windows] == ['Stainless steel', '2316 steel']
+        assert windows[0]['machining_context'] == {
+            'operation': 'Pocket roughing', 'strategy': 'Vortex', 'tool_type': 'End mill',
+            'tool_diameter_mm': 12., 'tool_flutes': 5.,
+            'feed_adjustment_percent': 60.6153, 'spindle_adjustment_percent': 110.,
+            'feed_adjustment_status': 'outside_range', 'spindle_adjustment_status': 'recorded',
+        }
+        missing_context = windows[1]['machining_context']
+        assert missing_context['feed_adjustment_status'] == missing_context['spindle_adjustment_status'] == 'missing'
+        assert all(value is None for key, value in missing_context.items() if not key.endswith('_status'))
+        assert [row['quality_expert'] for row in windows] == [
+            'material:aço inox' if has_specialist else 'general', 'general',
+        ]
+        assert [row['quality_label'] for row in windows] == [
+            'changed' if has_specialist else 'quiet', 'quiet',
+        ]
+        assert all(row['context_used'] is False for row in windows)
+        assert all(row[key] is None for row in windows for key in (
+            'recommended_feed_band', 'recommended_spindle_band',
+            'recommended_feed_percent_range', 'recommended_spindle_percent_range',
+        ))
 
 
 @pytest.mark.parametrize('mode', ['segment', 'both'])

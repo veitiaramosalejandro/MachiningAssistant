@@ -10,7 +10,7 @@ import shutil
 import tempfile
 
 from .active_dataset import resolve_dataset_dir, set_active_dataset
-from .build_fourclass import FIELDS as SAMPLE_FIELDS, build_fourclass_dataset
+from .build_fourclass import FIELDS as SAMPLE_FIELDS, LABELS, ORIGINAL_LABEL, build_fourclass_dataset
 from .build_segments import CSV_FIELDS as BASE_FIELDS, build_dataset_segments
 from .dataset_splits import read_split_csv, write_split_csv
 
@@ -59,9 +59,9 @@ def _relocate_build(base, staged, final, raw, records, snapshot, recipe):
     """Keep all base references inside the completed build and raw paths stable."""
     source_wavs = {row['recording_id']: Path(row['wav_path']) for row in records}
     samples = _json(staged/'samples.json')
-    good = {row['base_sample_id']: row['wav_file'] for row in samples if row['label'] == 'good'}
+    originals = {row['base_sample_id']: row['wav_file'] for row in samples if row['label'] == ORIGINAL_LABEL}
     for row in samples:
-        row['base_wav'] = good[row['base_sample_id']]
+        row['base_wav'] = originals[row['base_sample_id']]
         row['source_wav'] = _relative(source_wavs[row['recording_id']], final)
     _write_json(staged/'samples.json', samples)
     _write_rows(staged/'samples.csv', samples, SAMPLE_FIELDS)
@@ -72,7 +72,7 @@ def _relocate_build(base, staged, final, raw, records, snapshot, recipe):
     segments = _json(base/'segments.json')
     tails = _json(base/'tails.json')
     for row in segments:
-        row['wav_file'] = good[row['base_sample_id']]
+        row['wav_file'] = originals[row['base_sample_id']]
         row['source_wav'] = _relative(source_wavs[row['recording_id']], final)
     for row in tails:
         row['source_wav'] = _relative(source_wavs[row['recording_id']], final)
@@ -175,15 +175,16 @@ def prepare_fixed_dataset(data_dir, split_csv, output_dir, pointer_path, recipe_
                    for split in SPLITS}
     report = {'schema_version': 1, 'status': 'dry_run' if dry_run else 'building',
               'output_mode': 'replace', 'version_dir': None, 'data_dir': str(output), 'output_dir': str(output),
-              'raw_data_dir': str(raw), 'label_mode': 'synthetic_fourclass',
+              'raw_data_dir': str(raw), 'label_mode': f'synthetic_{len(LABELS)}class',
+              'num_classes': len(LABELS), 'class_names': list(LABELS), 'original_label': ORIGINAL_LABEL,
               'recording_count': len(records), 'new_recordings': plan['new_recordings'],
               'assignments': plan['assignments'], 'source_groups': plan['source_groups'],
               'new_source_split': new_source_split, 'base_split_counts': base_counts,
-              'split_counts': {split: value*4 for split, value in base_counts.items()},
+              'split_counts': {split: value*len(LABELS) for split, value in base_counts.items()},
               'short_tail_count': sum(row['frame_count'] % 220500 != 0 for row in records),
               'manual_override_count': len(overrides), 'previous_active_data_dir': str(active) if active else None,
               'active_pointer': str(pointer), 'would_rebuild': True,
-              'label_assumption': 'Original recordings are good by the selected synthetic-demo convention, not inferred from event quality scores.',
+              'label_assumption': f'Original recordings are {ORIGINAL_LABEL} by the selected synthetic-demo convention, not inferred from event quality scores.',
               'input_signature': {'recordings': signatures, 'assignments': plan['assignments'],
                                   'recipe': recipe, 'manual_overrides': override_signature}}
     if dry_run:
@@ -225,12 +226,14 @@ Short tails retained separately: {len(tails)}. Manual CSV targets preserved: {ap
 WAV format: 44100 Hz, stereo PCM16; each complete sample has 220500 frames.
 
 samples.csv is the combined training index; train.csv, val.csv and test.csv are
-companion indexes. labels.json defines the four synthetic-demo target names.
-Original good waveforms retain their PCM bytes; other tiers add the configured
+companion indexes. labels.json defines the {len(LABELS)} synthetic-demo target names:
+{', '.join(f'{index + 1}={name}' for index, name in enumerate(LABELS))}.
+The internal label_index is 0..{len(LABELS) - 1}; quality_level is label_index + 1.
+Original {ORIGINAL_LABEL} waveforms retain their PCM bytes; other tiers add the configured
 right-channel sine. These labels are not measured machining-quality grades.
 
-segments.json/csv describe original bases and point to the corresponding good WAV
-inside this same directory. Every generated sample's base_wav uses that good path.
+segments.json/csv describe original bases and point to the corresponding {ORIGINAL_LABEL} WAV
+inside this same directory. Every generated sample's base_wav uses that original path.
 tails/ and tails.json/csv retain incomplete originals without padding or synthesis.
 base_dataset_summary.json records the full original-frame coverage.
 source_wav paths resolve against this directory to the unchanged raw recordings.
@@ -240,7 +243,7 @@ resolved_config.json refers to segments.json and recording_splits.csv locally.
 Run Dataset/Preprocessing/prepare_dataset.py to rebuild this fixed directory.
 A complete new build is validated before replacing it; raw recordings, model
 checkpoints and other output directories are not rewritten by this operation.
-Current CSV target edits within the same four classes are retained when their
+Current CSV target edits within the same {len(LABELS)} classes are retained when their
 original base PCM is unchanged; samples.json retains generation-time labels.
 ''', encoding='utf-8')
         _validate_paths(staged, output, records, samples, segments, tails, workspace)

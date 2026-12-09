@@ -17,14 +17,17 @@ import wave
 import numpy as np
 import torch
 
-from fourclass_prediction import WavClassifier
+from fourclass_prediction import WavClassifier, print_quality_result, wav_context_timeline
 
 
 class StreamingClassifier:
     """Buffer raw stereo PCM counts and reuse one loaded WavClassifier."""
 
-    def __init__(self, predictor):
+    def __init__(self, predictor, context_provider=None):
         self.predictor = predictor
+        if getattr(predictor, 'context_schema', None) and context_provider is None:
+            raise ValueError('This checkpoint requires a CNC context provider for the stream.')
+        self.context_provider = context_provider
         self.sample_rate = predictor.sample_rate
         self.valid_frames = predictor.valid_frames
         self.reset()
@@ -60,7 +63,7 @@ class StreamingClassifier:
             remaining -= count
         self.pending_frames -= self.valid_frames
 
-    def push(self, pcm, sample_rate=None, context_provider=None, window_callback=None):
+    def push(self, pcm, sample_rate=None):
         if self._finished:
             raise RuntimeError('Session is finished; call reset() or create a new session before another recording')
         if sample_rate is not None and sample_rate != self.sample_rate:
@@ -81,23 +84,13 @@ class StreamingClassifier:
             window = self._next_window()
             start = self.processed_frames
             end = start+self.valid_frames
-            window_artifact = None
-            if window_callback is not None:
-                window_artifact = window_callback(
-                    window, self.emitted_windows, start / self.sample_rate, end / self.sample_rate
-                )
-            context = None if context_provider is None else context_provider(
-                start / self.sample_rate, end / self.sample_rate
-            )
-            prediction = self.predictor.predict_pcm(
-                window, sample_rate=self.sample_rate, context=context
-            )
-            result = {**prediction, 'sequence_number': self.emitted_windows,
-                      'start_frame': start, 'end_frame': end,
-                      'start_s': start/self.sample_rate, 'end_s': end/self.sample_rate}
-            if window_artifact is not None:
-                result['audio_window_file'] = str(window_artifact)
-            results.append(result)
+            context = {} if self.context_provider is None else {
+                'context': self.context_provider(start/self.sample_rate, end/self.sample_rate),
+            }
+            prediction = self.predictor.predict_pcm(window, sample_rate=self.sample_rate, **context)
+            results.append({**prediction, 'sequence_number': self.emitted_windows,
+                            'start_frame': start, 'end_frame': end,
+                            'start_s': start/self.sample_rate, 'end_s': end/self.sample_rate})
             # Commit consumption after successful inference; no input is lost
             # merely because a caller catches an inference exception.
             self._consume_window()
@@ -118,7 +111,7 @@ class StreamingClassifier:
                 'session_finished': True}
 
 
-def replay_stream(predictor, wav_path, output_path, chunk_ms=20., realtime=False, on_result=None):
+def replay_stream(predictor, wav_path, output_path, chunk_ms=20., realtime=False, on_result=None, *, context_provider=None):
     """Read one WAV incrementally and flush each completed prediction as JSONL."""
     if not math.isfinite(chunk_ms) or chunk_ms <= 0:
         raise ValueError('chunk_ms must be finite and positive')
@@ -129,7 +122,13 @@ def replay_stream(predictor, wav_path, output_path, chunk_ms=20., realtime=False
     output_path = Path(output_path).expanduser().resolve()
     if output_path in (wav_path, predictor.checkpoint_file):
         raise ValueError('Stream output must not overwrite the input WAV or checkpoint')
-    streamer = StreamingClassifier(predictor)
+    if context_provider is None:
+        timeline = wav_context_timeline(predictor, wav_path)
+        if timeline is not None:
+            if output_path in timeline.source_files:
+                raise ValueError('Stream output must not overwrite the input context')
+            context_provider = timeline.for_prediction_window
+    streamer = StreamingClassifier(predictor, context_provider=context_provider)
     counts = Counter({name: 0 for name in predictor.class_names})
     confidence_sum = 0.
     received_chunks = 0
@@ -182,6 +181,7 @@ def replay_stream(predictor, wav_path, output_path, chunk_ms=20., realtime=False
             'wall_time_seconds': wall_time, 'class_names': predictor.class_names,
             'num_classes': len(predictor.class_names), 'predicted_label_counts': dict(counts),
             'device': str(predictor.device),
+            'context_used': bool(getattr(predictor, 'context_schema', None)),
             'mean_confidence': confidence_sum/summary['emitted_windows'] if summary['emitted_windows'] else None,
             'confidence_uncalibrated': True, 'normalizer_refitted': False,
             'session_policy': 'one WAV per session; model runs independently for each complete window',
@@ -192,6 +192,7 @@ def run_streaming(StateClassifier, ModelConfig, model_family, argv=None):
     parser = argparse.ArgumentParser(description='Classify complete five-second windows from stereo PCM16 WAV chunks.')
     parser.add_argument('--checkpoint', type=Path, required=True)
     parser.add_argument('--wav', type=Path, required=True)
+    parser.add_argument('--context', type=Path, help='Context JSON on the same playback clock as the WAV')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--report', type=Path)
     parser.add_argument('--chunk-ms', type=float, default=20.)
@@ -217,6 +218,12 @@ def run_streaming(StateClassifier, ModelConfig, model_family, argv=None):
     torch.set_num_threads(args.threads)
     started = time.perf_counter()
     predictor = WavClassifier(checkpoint, model_family, StateClassifier, ModelConfig, device=args.device)
+    try:
+        timeline = wav_context_timeline(predictor, wav_path, args.context)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    if timeline is not None and any(path in (output, report) for path in timeline.source_files):
+        parser.error('Output and report must not overwrite the input context')
     model_load_seconds = time.perf_counter()-started
     print('Checkpoint loaded successfully.', flush=True)
     print(f'Device: {predictor.device}', flush=True)
@@ -224,16 +231,15 @@ def run_streaming(StateClassifier, ModelConfig, model_family, argv=None):
     print('-'*64, flush=True)
 
     def display(row):
-        print(f"Window {row['sequence_number']}: [{row['start_s']:.3f}, {row['end_s']:.3f}) s; "
-              f"label={row['predicted_label']}; confidence={row['confidence']:.6f}", flush=True)
+        print_quality_result(row, row['start_s'], row['end_s'])
 
-    summary = replay_stream(predictor, wav_path, output, args.chunk_ms, args.realtime, display)
+    context_options = {'context_provider': timeline.for_prediction_window} if timeline is not None else {}
+    summary = replay_stream(predictor, wav_path, output, args.chunk_ms, args.realtime, display, **context_options)
     summary['model_load_seconds'] = model_load_seconds
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False)+'\n', encoding='utf-8')
     print('-'*64, flush=True)
     print(f"Emitted windows: {summary['emitted_windows']}; classified signal duration: {summary['processed_signal_duration_s']:.3f} s.", flush=True)
     print(f"Trailing frames: {summary['trailing_frames']}; replay wall time: {summary['wall_time_seconds']:.3f} s.", flush=True)
-    print('Class scores are uncalibrated.', flush=True)
     print('-'*64, flush=True)
     return 0

@@ -67,19 +67,30 @@ def paths(tmp_path):
 def verify_output(paths, report, counts):
     output = paths['output_dir']
     assert report['status'] == 'prepared' and report['output_mode'] == 'replace'
+    names = ['Non-conforming', 'Deficient', 'Conforming', 'Good', 'Excellent']
+    assert report['label_mode'] == 'synthetic_5class' and report['num_classes'] == 5
+    assert report['class_names'] == names and report['original_label'] == 'Excellent'
     assert report['version_dir'] is None
     assert Path(report['data_dir']) == output and Path(report['output_dir']) == output
     assert resolve_dataset_dir(pointer_path=paths['pointer_path']) == output
     assert not (output/'fourclass_5s').exists()
     samples = json_read(output/'samples.json')
-    good = {row['base_sample_id']: row['wav_file'] for row in samples if row['label'] == 'good'}
+    assert json_read(output/'labels.json') == {str(index): name for index, name in enumerate(names)}
+    originals = {row['base_sample_id']: row['wav_file'] for row in samples if row['label'] == 'Excellent'}
     for row in samples:
-        assert row['base_wav'] == good[row['base_sample_id']]
+        assert row['label'] == names[row['label_index']]
+        assert row['quality_level'] == row['label_index'] + 1
+        assert row['base_wav'] == originals[row['base_sample_id']]
         assert (output/row['wav_file']).is_file() and (output/row['base_wav']).is_file()
         assert (output/row['source_wav']).resolve() == paths['data_dir']/row['recording_id']/'audio_000000.wav'
         assert row['original_quality_score'] == 3
+        if row['label'] == 'Excellent':
+            assert row['label_index'] == 4 and row['quality_level'] == 5
+            with wave.open(str(output/row['source_wav']), 'rb') as original, wave.open(str(output/row['wav_file']), 'rb') as retained:
+                original.setpos(row['start_frame'])
+                assert original.readframes(row['frame_count']) == retained.readframes(row['frame_count'])
     for row in json_read(output/'segments.json'):
-        assert row['wav_file'] == good[row['base_sample_id']]
+        assert row['wav_file'] == originals[row['base_sample_id']]
         assert (output/row['source_wav']).is_file()
     tails = json_read(output/'tails.json')
     for row in tails:
@@ -123,10 +134,10 @@ def test_first_build_allows_empty_finder_folder_and_rebuild_replaces_same_path(p
 
     monkeypatch.setattr(fixed, 'build_dataset_segments', tracked)
     first = fixed.prepare_fixed_dataset(**paths)
-    verify_output(paths, first, {'train': 4, 'val': 4, 'test': 4})
+    verify_output(paths, first, {'train': 5, 'val': 5, 'test': 5})
     (output/'stale_generated_note.txt').write_text('must disappear on the next complete build')
     second = fixed.prepare_fixed_dataset(**paths)
-    verify_output(paths, second, {'train': 4, 'val': 4, 'test': 4})
+    verify_output(paths, second, {'train': 5, 'val': 5, 'test': 5})
     assert len(calls) == 2
     assert not (output/'stale_generated_note.txt').exists()
     assert files(paths['data_dir']) == original_raw
@@ -135,18 +146,18 @@ def test_first_build_allows_empty_finder_folder_and_rebuild_replaces_same_path(p
 
 def test_added_raw_source_and_manual_targets_survive_a_fixed_rebuild(paths):
     first = fixed.prepare_fixed_dataset(**paths)
-    output = verify_output(paths, first, {'train': 4, 'val': 4, 'test': 4})
+    output = verify_output(paths, first, {'train': 5, 'val': 5, 'test': 5})
     old_assignments = read_split_csv(paths['split_csv'])
     rows = csv_read(output/'train.csv')
-    rows[0]['label'], rows[1]['label'] = rows[1]['label'], rows[0]['label']
-    rows[0]['label_index'], rows[1]['label_index'] = rows[1]['label_index'], rows[0]['label_index']
+    rows[0]['label'], rows[-1]['label'] = rows[-1]['label'], rows[0]['label']
+    rows[0]['label_index'], rows[-1]['label_index'] = rows[-1]['label_index'], rows[0]['label_index']
     edited = {row['sample_id']: (row['label'], row['label_index']) for row in rows}
     with (output/'train.csv').open('w', encoding='utf-8-sig', newline='') as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0])); writer.writeheader(); writer.writerows(rows)
     write_raw(paths['data_dir'], 'new source', amplitude=14, tail=11)
     original_raw = files(paths['data_dir'])
     result = fixed.prepare_fixed_dataset(**paths)
-    verify_output(paths, result, {'train': 8, 'val': 4, 'test': 4})
+    verify_output(paths, result, {'train': 10, 'val': 5, 'test': 5})
     assert result['manual_override_count'] == 2
     assert result['new_recordings'] == ['new source']
     assignments = read_split_csv(paths['split_csv'])
@@ -154,6 +165,8 @@ def test_added_raw_source_and_manual_targets_survive_a_fixed_rebuild(paths):
     assert assignments[-1] == {'recording_id': 'new source', 'source_recording_id': 'new source', 'split': 'train'}
     current = {row['sample_id']: (row['label'], row['label_index']) for row in csv_read(output/'train.csv')}
     assert all(current[key] == value for key, value in edited.items())
+    assert all(int(row['quality_level']) == int(row['label_index']) + 1
+               for row in csv_read(output/'train.csv'))
     assert files(paths['data_dir']) == original_raw
 
 

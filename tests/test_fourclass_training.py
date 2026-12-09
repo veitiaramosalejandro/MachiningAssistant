@@ -21,6 +21,7 @@ from Dataset.Preprocessing.fourclass_data import RawFourClassDataset, load_manif
 
 VALID = 65
 FS = 44100
+FIVE_NAMES = ['Non-conforming', 'Deficient', 'Conforming', 'Good', 'Excellent']
 
 
 def read_json(path):
@@ -49,9 +50,10 @@ def model_classes(family, monkeypatch):
     return classifier_module.StateClassifier, model_module.ModelConfig
 
 
-def make_data(root, class_count=3):
+def make_data(root, class_count=3, *, names=None, original_quality_score=None):
     root.mkdir()
-    names = [f'state_{index}' for index in range(class_count)]
+    names = list(names) if names is not None else [f'state_{index}' for index in range(class_count)]
+    class_count = len(names)
     (root/'labels.json').write_text(json.dumps({str(index): name for index, name in enumerate(names)}))
     (root/'dataset_summary.json').write_text(json.dumps({'synthetic_only': True, 'label_semantics': 'Temporary engineering fixture labels'}))
     t = np.arange(VALID)/VALID
@@ -69,6 +71,8 @@ def make_data(root, class_count=3):
                          'split': split, 'label': names[index], 'label_index': index, 'wav_file': relative.as_posix(),
                          'frame_count': VALID, 'start_frame': 0, 'end_frame_exclusive': VALID,
                          'start_seconds': 0., 'end_seconds_exclusive': VALID/FS, 'duration_seconds': VALID/FS})
+            if original_quality_score is not None:
+                rows[-1]['original_quality_score'] = original_quality_score
         write_csv(root/f'{split}.csv', rows)
     return names
 
@@ -111,34 +115,6 @@ def test_reconstruction_loss_excludes_alignment_padding_and_keeps_valid_gradient
     loss['loss'].backward()
     assert prediction.grad[:, :VALID].abs().sum() > 0
     assert prediction.grad[:, VALID:].count_nonzero() == 0
-
-
-def test_cnn_multimodal_training_consumes_context_and_persists_contract(tmp_path, monkeypatch):
-    data = tmp_path/'data'; make_data(data, class_count=3)
-    context_path = tmp_path/'contexts.json'
-    contexts = {}
-    for row in load_manifest(data, valid_frames=VALID):
-        sample_id = row['sample_id']
-        contexts[sample_id] = {
-            'SchemaVersion': 1, 'ContextId': f'ctx-{sample_id}',
-            'MachineId': 'machine-1', 'DriverSessionId': 'session-1',
-            'OccurredAtUtc': '2026-01-01T00:00:00Z',
-            'ActualSpindleRpm': 8000 + row['label_index'],
-            'ActualFeedMmPerMin': 1200 + row['label_index'],
-            'SPowerPercent': 40 + row['label_index'], 'WPowerPercent': 20,
-            'ToolDiameterMm': 10, 'ToolTeethCount': 4,
-            'ToolRemainingUsePercent': 90 - row['label_index'],
-        }
-    context_path.write_text(json.dumps(contexts), encoding='utf-8')
-    classes = model_classes('CNN1D-VAE', monkeypatch)
-    output = tmp_path/'run'
-    assert call_train(classes, 'CNN1D-VAE', data, output, 1,
-                      '--cnc-context', str(context_path), '--eval-every', '1') == 0
-    checkpoint = load_checkpoint(output/'last.pt')
-    assert checkpoint['context_dim'] == 7
-    assert checkpoint['context_embedding_dim'] == 8
-    assert checkpoint['context_normalizer']['context_schema_version'] == 2
-    assert 'context_encoder.0.weight' in checkpoint['model_state_dict']
 
 
 def test_metrics_keep_all_configured_classes_but_balance_only_present_true_classes():
@@ -219,14 +195,20 @@ def test_actual_nonfinite_gradients_still_stop_training(bad_value):
 
 
 @pytest.mark.parametrize('family', ['CNN1D-VAE', 'LSTM-VAE'])
-def test_real_model_training_saves_dynamic_class_checkpoint_and_best_predictions(tmp_path, monkeypatch, family):
-    data = tmp_path/'data'; names = make_data(data, class_count=3)
+def test_real_model_training_saves_five_quality_tier_checkpoint_and_best_predictions(tmp_path, monkeypatch, family):
+    data = tmp_path/'data'
+    names = make_data(data, names=FIVE_NAMES, original_quality_score=3)
     classes = model_classes(family, monkeypatch)
     output = tmp_path/'run'
     assert call_train(classes, family, data, output, 2, '--eval-every', '20') == 0
     last = load_checkpoint(output/'last.pt')
     assert last['task'] == 'classification' and last['model_family'] == family
-    assert last['class_names'] == names and last['num_classes'] == 3
+    assert last['class_names'] == names == FIVE_NAMES and last['num_classes'] == 5
+    training_rows = [row for row in load_manifest(data, valid_frames=VALID) if row['split'] == 'train']
+    assert [row['label_index'] for row in training_rows] == list(range(5))
+    assert [row['label'] for row in training_rows] == FIVE_NAMES
+    with (data/'train.csv').open(encoding='utf-8-sig', newline='') as handle:
+        assert {row['original_quality_score'] for row in csv.DictReader(handle)} == {'3'}
     assert last['sample_rate'] == FS and last['valid_frames'] == VALID
     assert last['model_config']['sequence_length'] == (128 if family == 'CNN1D-VAE' else VALID)
     if family == 'LSTM-VAE':
@@ -244,23 +226,23 @@ def test_real_model_training_saves_dynamic_class_checkpoint_and_best_predictions
     metrics = read_json(output/'metrics.json')
     assert metrics['evaluation_weights'] == 'validation-selected best'
     assert Path(metrics['evaluation_checkpoint']) == output/'best.pt'
-    assert np.asarray(metrics['test']['confusion_matrix']).shape == (3, 3)
+    assert np.asarray(metrics['test']['confusion_matrix']).shape == (5, 5)
     assert metrics['test']['sample_count'] == 2
-    assert metrics['label_counts']['train'] == [1, 1, 1]
+    assert metrics['label_counts']['train'] == [1, 1, 1, 1, 1]
     with (output/'test_predictions.csv').open(encoding='utf-8-sig', newline='') as handle:
         predictions = list(csv.DictReader(handle))
     assert len(predictions) == 2
     assert {key for key in predictions[0] if key.startswith('probability_class_')} == {
-        'probability_class_0', 'probability_class_1', 'probability_class_2'}
+        f'probability_class_{index}' for index in range(5)}
     best = load_checkpoint(output/'best.pt')
     classifier, config = classes
-    restored = classifier(config(**best['model_config']), num_classes=3).eval()
+    restored = classifier(config(**best['model_config']), num_classes=5).eval()
     restored.load_state_dict(best['model_state_dict'])
     rows = [row for row in load_manifest(data, valid_frames=VALID) if row['split'] == 'test']
     dataset = RawFourClassDataset(data, rows, best['normalizer'], best['model_config']['sequence_length'], valid_frames=VALID)
     with torch.inference_mode():
         expected = restored(dataset[0][0][None], reconstruct=False)['logits'].softmax(-1)[0].numpy()
-    np.testing.assert_allclose([float(predictions[0][f'probability_class_{index}']) for index in range(3)], expected, atol=1e-7, rtol=1e-6)
+    np.testing.assert_allclose([float(predictions[0][f'probability_class_{index}']) for index in range(5)], expected, atol=1e-7, rtol=1e-6)
     assert metrics['evaluation_epoch'] == best['checkpoint_epoch']
     assert Path(predictions[0]['absolute_wav_file']).is_file()
 

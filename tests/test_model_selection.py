@@ -337,6 +337,134 @@ def prediction_files(tmp_path):
     return checkpoint, wav
 
 
+@pytest.mark.parametrize('model,task', [('cnn', 'classification'), ('lstm', 'reconstruction')])
+def test_rtsp_inference_dispatches_user_url_without_wav(app, prediction_files, tmp_path, capsys, model, task):
+    checkpoint, _ = prediction_files
+    url = 'rtsp://reader:secret@192.0.2.10:8554/audio?token=private'
+    root = tmp_path/'live outputs'
+    assert app.module.main([
+        '--mode', 'infer', '--input-mode', 'rtsp', '--model', model, '--task', task,
+        '--checkpoint', str(checkpoint), '--rtsp-url', url, '--output-dir', str(root),
+        '--device', 'cpu', '--duration', '12', '--timeout', '8', '--chunk-ms', '10',
+        '--ffmpeg', '/path with spaces/ffmpeg', '--threads', '2',
+    ]) == 0
+    command, kwargs = app.calls[0]
+    assert command[:2] == [sys.executable, str(PROJECT/'Integration'/'rtsp_infer.py')]
+    assert option(command, '--url') == url
+    assert option(command, '--model') == model and option(command, '--task') == task
+    assert option(command, '--device') == 'cpu'
+    assert option(command, '--threads') == '2'
+    assert float(option(command, '--duration')) == 12
+    assert float(option(command, '--timeout')) == 8
+    assert float(option(command, '--chunk-ms')) == 10
+    assert option(command, '--ffmpeg') == '/path with spaces/ffmpeg'
+    assert Path(option(command, '--output-dir')).relative_to(root).parts[1:] == (task, model)
+    assert '--wav' not in command and not app.training_roots
+    assert kwargs == {'cwd': PROJECT, 'shell': False}
+    assert 'secret' not in capsys.readouterr().out
+
+
+def test_rtsp_defaults_to_classification_and_continuous_run(app, prediction_files):
+    checkpoint, _ = prediction_files
+    assert app.module.main(['--mode', 'infer', '--input-mode', 'rtsp', '--model', 'cnn',
+                            '--checkpoint', str(checkpoint), '--rtsp-url', 'rtsp://host/audio']) == 0
+    command, _ = app.calls[0]
+    assert option(command, '--task') == 'classification'
+    assert '--duration' not in command
+    parts = Path(option(command, '--output-dir')).relative_to(PROJECT / 'RTSP_Recordings').parts
+    assert len(parts) == 3 and parts[1:] == ('classification', 'cnn')
+
+
+def test_multiple_rtsp_urls_reach_supervisor_with_shared_settings(app, prediction_files, tmp_path, monkeypatch):
+    checkpoint, _ = prediction_files
+    dispatched = []
+    monkeypatch.setattr(app.module, 'run_multi_rtsp', lambda argv: dispatched.append(argv) or 0)
+    urls = ['rtsp://192.0.2.10:8554/audio', 'rtsp://192.0.2.20:8554/audio']
+    root = tmp_path / 'recordings'
+    assert app.module.main([
+        '--mode', 'infer', '--input-mode', 'rtsp', '--model', 'cnn',
+        '--checkpoint', str(checkpoint), '--output-dir', str(root), '--device', 'cpu',
+        '--duration', '10', '--threads', '2', '--rtsp-url', urls[0], '--rtsp-url', urls[1],
+    ]) == 0
+    assert len(dispatched) == 1 and not app.calls
+    args = dispatched[0]
+    assert [args[i + 1] for i, value in enumerate(args) if value == '--url'] == urls
+    assert option(args, '--checkpoint') == str(checkpoint.resolve())
+    assert option(args, '--device') == 'cpu' and option(args, '--threads') == '2'
+    assert float(option(args, '--duration')) == 10
+    assert Path(option(args, '--output-dir')).relative_to(root).parts[1:] == ('multi_stream',)
+
+
+def test_named_rtsp_config_routes_to_supervisor(app, prediction_files, tmp_path, monkeypatch):
+    checkpoint, _ = prediction_files
+    config = tmp_path / 'stream inputs.json'
+    config.write_text('{"streams":[{"name":"mic_01","url":"rtsp://host/audio"}]}')
+    dispatched = []
+    monkeypatch.setattr(app.module, 'run_multi_rtsp', lambda argv: dispatched.append(argv) or 0)
+    assert app.module.main([
+        '--mode', 'infer', '--input-mode', 'rtsp', '--model', 'lstm', '--task', 'reconstruction',
+        '--checkpoint', str(checkpoint), '--rtsp-config', str(config),
+    ]) == 0
+    assert not app.calls and len(dispatched) == 1
+    assert option(dispatched[0], '--config') == str(config.resolve())
+    assert option(dispatched[0], '--task') == 'reconstruction'
+    assert '--url' not in dispatched[0]
+
+
+def test_rtsp_config_can_supply_all_models_and_checkpoints(app, tmp_path, monkeypatch):
+    config = tmp_path / 'streams.json'
+    config.write_text('{"streams": [{"name":"cam_a", "url":"rtsp://host/audio", "model":"custom", "checkpoint":"weights.pt"}]}')
+    dispatched = []
+    monkeypatch.setattr(app.module, 'run_multi_rtsp', lambda argv: dispatched.append(argv) or 0)
+    assert app.module.main(['--mode', 'infer', '--input-mode', 'rtsp', '--rtsp-config', str(config)]) == 0
+    assert '--model' not in dispatched[0] and '--checkpoint' not in dispatched[0]
+    assert Path(option(dispatched[0], '--output-dir')).parent.parent == PROJECT / 'RTSP_Recordings'
+
+
+def test_single_rtsp_accepts_registered_plugin_model(app, prediction_files, tmp_path):
+    checkpoint, _ = prediction_files
+    plugin = tmp_path / 'model_adapter.py'
+    plugin.write_text('# Passed to the worker, not imported by launcher tests.\n')
+    assert app.module.main([
+        '--mode', 'infer', '--input-mode', 'rtsp', '--model', 'audio_transformer',
+        '--model-plugin', str(plugin), '--checkpoint', str(checkpoint), '--rtsp-url', 'rtsp://host/audio',
+    ]) == 0
+    args = app.calls[0][0]
+    assert option(args, '--model') == 'audio_transformer'
+    assert option(args, '--model-plugin') == str(plugin.resolve())
+
+
+def test_rtsp_config_and_urls_are_rejected_together(app, prediction_files, tmp_path):
+    checkpoint, _ = prediction_files
+    config = tmp_path / 'streams.json'
+    config.write_text('{"streams": []}')
+    with pytest.raises(SystemExit) as raised:
+        app.module.main(['--mode', 'infer', '--input-mode', 'rtsp', '--model', 'cnn',
+                         '--checkpoint', str(checkpoint), '--rtsp-config', str(config),
+                         '--rtsp-url', 'rtsp://host/audio'])
+    assert raised.value.code == 2 and not app.calls
+
+
+@pytest.mark.parametrize('extra', [
+    ['--duration', '0'], ['--timeout', 'nan'], ['--wav', 'input.wav'],
+    ['--no-realtime'], ['--max-windows', '1'], ['--resume', 'old.pt'],
+])
+def test_rtsp_rejects_incompatible_or_invalid_options_before_dispatch(app, prediction_files, extra):
+    checkpoint, _ = prediction_files
+    with pytest.raises(SystemExit) as raised:
+        app.module.main(['--mode', 'infer', '--input-mode', 'rtsp', '--model', 'cnn',
+                         '--checkpoint', str(checkpoint), '--rtsp-url', 'rtsp://host/audio', *extra])
+    assert raised.value.code == 2
+    assert not app.calls
+
+
+def test_rtsp_url_cannot_accidentally_start_default_training(app):
+    with pytest.raises(SystemExit) as raised:
+        app.module.main(['--model', 'cnn', '--rtsp-url', 'rtsp://host/audio'])
+    assert raised.value.code == 2
+    assert not app.calls and not app.training_roots
+
+
 @pytest.mark.parametrize('model', ['cnn', 'lstm'])
 @pytest.mark.parametrize('input_mode', ['file', 'stream'])
 def test_infer_defaults_to_classification_and_routes_selected_input(app, prediction_files, tmp_path, model, input_mode):

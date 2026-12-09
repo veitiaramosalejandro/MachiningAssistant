@@ -1,4 +1,4 @@
-"""Verify deterministic four-class synthesis and preservation of base signals."""
+"""Verify deterministic five-class synthesis and preservation of base signals."""
 from __future__ import annotations
 
 from collections import Counter, defaultdict
@@ -13,7 +13,7 @@ import pytest
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
-from Dataset.Preprocessing.build_fourclass import build_fourclass_dataset
+from Dataset.Preprocessing.build_fourclass import LABELS, ORIGINAL_LABEL, _validated_config, build_fourclass_dataset
 from Dataset.Preprocessing.build_segments import build_dataset_segments
 from Dataset.Preprocessing.dataset_splits import write_split_csv
 
@@ -97,17 +97,30 @@ def payloads_by_identity(output):
             for row in json_read(output/'samples.json')}
 
 
-def test_four_classes_match_the_logged_injection_and_preserve_original_channels(original_segments, config, tmp_path):
+def test_five_classes_match_the_logged_injection_and_preserve_original_channels(original_segments, config, tmp_path):
     source = original_segments
     bases = json_read(source/'segments.json')
-    output = tmp_path/'fourclass'
+    original_bytes = {row['base_sample_id']: (source/row['wav_file']).read_bytes() for row in bases}
+    output = tmp_path/'fiveclass'
     summary = build_fourclass_dataset(source, output, config)
     samples = json_read(output/'samples.json')
-    assert len(samples) == 4*len(bases) == 20
+    assert config['labels'] == list(LABELS) == ['Non-conforming', 'Deficient', 'Conforming', 'Good', 'Excellent']
+    assert config['peak_amplitude_ratios'] == [3.0, 1.5, .75, .25, 0.0]
+    assert len(samples) == len(LABELS)*len(bases) == 25
     assert Counter(row['label'] for row in samples) == {label: len(bases) for label in config['labels']}
-    assert {row['label']: row['label_index'] for row in samples} == dict(zip(config['labels'], range(4)))
+    assert {row['label']: row['label_index'] for row in samples} == dict(zip(config['labels'], range(5)))
+    assert {row['label']: row['quality_level'] for row in samples} == dict(zip(config['labels'], range(1, 6)))
     assert summary['base_sample_count'] == len(bases)
     assert summary['sample_count'] == len(samples)
+    assert summary['num_classes'] == 5 and summary['class_names'] == list(LABELS)
+    assert summary['original_label'] == ORIGINAL_LABEL == 'Excellent'
+    assert summary['original_excellent_count'] == summary['original_sample_count'] == len(bases)
+    assert summary['modified_signal_count'] == 4*len(bases)
+    assert summary['verification']['original_pcm_identical_to_base'] is True
+    assert summary['synthetic_only'] is True
+    assert json_read(output/'labels.json') == {str(index): label for index, label in enumerate(LABELS)}
+    resolved = json_read(output/'resolved_config.json')
+    assert resolved['original_label_index'] == 4 and resolved['quality_levels']['Excellent'] == 5
     assert len({row['sample_id'] for row in samples}) == len(samples)
     training_rms = [np.sqrt(np.mean(pcm_read(source/row['wav_file'])[:, 1].astype(np.float64)**2))
                     for row in bases if row['split'] == 'train']
@@ -135,6 +148,9 @@ def test_four_classes_match_the_logged_injection_and_preserve_original_channels(
             np.testing.assert_array_equal(result[:, 0], raw[:, 0])
             assert row['original_quality_score'] == 3
             assert row['original_machine_state'] == 'machining'
+            assert row['original_label'] == 'Excellent'
+            assert row['synthetic_only'] is True
+            assert row['is_synthetic_signal'] is (row['label'] != ORIGINAL_LABEL)
             assert row['reference_rms_pcm'] == pytest.approx(expected_reference)
             assert row['generation_frequency_hz'] == config['sine_frequency_hz'] == 1000
             assert row['injection_channel'] == 1
@@ -146,16 +162,22 @@ def test_four_classes_match_the_logged_injection_and_preserve_original_channels(
             assert not path.is_absolute()
             assert path.parts[:3] == (row['split'], row['label'], row['recording_id'])
             assert path.name == Path(base['wav_file']).name
-            if row['label'] == 'good':
+            if row['label'] == ORIGINAL_LABEL:
                 np.testing.assert_array_equal(result, raw)
+                assert row['quality_level'] == 5 and row['original_quality_score'] == 3
+                assert row['right_changed_frame_count'] == 0
+                assert row['label_origin'] == 'user_convention_original_signal_is_excellent'
             else:
                 expected = np.rint(raw[:, 1].astype(np.float64) + amplitude*np.sin(2*np.pi*1000*t + phase))
                 np.testing.assert_array_equal(result[:, 1], expected.astype(np.int16))
+                assert row['right_changed_frame_count'] > 0
+        assert (source/base['wav_file']).read_bytes() == original_bytes[base_id]
     assert len(set(random_parameters)) == len(bases)
     for split in ['train', 'val', 'test']:
         rows = csv_read(output/f'{split}.csv')
         assert {row['sample_id'] for row in rows} == {row['sample_id'] for row in samples if row['split'] == split}
         assert {row['split'] for row in rows} == {split}
+        assert all(int(row['quality_level']) == int(row['label_index'])+1 for row in rows)
     groups = {split: {row['source_recording_id'] for row in samples if row['split'] == split}
               for split in ['train', 'val', 'test']}
     assert not groups['train'] & groups['val']
@@ -233,13 +255,37 @@ def test_same_source_cannot_cross_sets_even_if_row_and_csv_are_changed_together(
 
 
 def test_pcm_overflow_is_reported_instead_of_clipped(original_segments, config, tmp_path):
+    config['amplitude_jitter_fraction'] = 0
     for row in json_read(original_segments/'segments.json'):
         if row['split'] == 'train':
             values = pcm_read(original_segments/row['wav_file'])
-            values[:, 1] = 30000
+            # Only the strongest tier overflows: 9000 + 3*9000 > 32767,
+            # while 9000 + 1.5*9000 is safe. It must be checked at index zero.
+            values[:, 1] = 9000
             pcm_write(original_segments/row['wav_file'], values)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match='PCM16 overflow.*Non-conforming'):
         build_fourclass_dataset(original_segments, tmp_path/'out', config)
+    assert not (tmp_path/'out').exists()
+
+
+@pytest.mark.parametrize('ratios', [
+    [3., 1.5, .25, 0.],
+    [3., 1.5, .75, .25, .1],
+    [3., 1.5, .75, -.25, 0.],
+    [3., 1.5, .75, .75, 0.],
+    [0., .25, .75, 1.5, 3.],
+    [float('nan'), 1.5, .75, .25, 0.],
+])
+def test_five_tier_amplitudes_must_decrease_to_zero(config, ratios):
+    config['peak_amplitude_ratios'] = ratios
+    with pytest.raises(ValueError, match='amplitude ratios|Amplitude ratios'):
+        _validated_config(config)
+
+
+def test_five_labels_require_the_requested_order(config):
+    config['labels'] = list(reversed(config['labels']))
+    with pytest.raises(ValueError, match='Expected labels Non-conforming'):
+        _validated_config(config)
 
 
 def test_nonempty_output_is_rejected_without_touching_existing_result(original_segments, config, tmp_path):

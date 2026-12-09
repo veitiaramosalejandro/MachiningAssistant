@@ -75,7 +75,8 @@ def test_dynamic_class_counts_and_real_single_variants_are_supported(tmp_path, c
 
 
 def test_relabel_csv_and_labels_without_rewriting_generated_label_metadata(tmp_path):
-    root = tmp_path/'dataset'; rows = make_dataset(root, data.CLASS_NAMES)
+    legacy_names = ('good', 'sufficient', 'bad', 'very_bad')
+    root = tmp_path/'dataset'; rows = make_dataset(root, legacy_names)
     assert len(data.load_class_names(root)) == 4
     data.load_manifest(root, valid_frames=8)
     (root/'labels.json').write_text(json.dumps({'0': 'original', '1': 'injected'}))

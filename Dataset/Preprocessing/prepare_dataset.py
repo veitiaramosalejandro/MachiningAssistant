@@ -23,7 +23,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from Dataset.Preprocessing.active_dataset import ACTIVE_DATASET_POINTER, resolve_dataset_dir, set_active_dataset
 from Dataset.Preprocessing.build_segments import build_dataset_segments
-from Dataset.Preprocessing.build_fourclass import LABELS, build_fourclass_dataset, _validated_config
+from Dataset.Preprocessing.build_fourclass import LABELS, ORIGINAL_LABEL, build_fourclass_dataset, _validated_config
 from Dataset.Preprocessing.dataset_splits import read_split_csv, write_split_csv
 from Dataset.Preprocessing.recording_inventory import scan_recordings, plan_assignments
 
@@ -59,12 +59,12 @@ def _sample_key(row):
 
 
 def _manual_overrides(active_dir):
-    """Keep explicit CSV edits within the selected four-class label definition."""
+    """Keep explicit CSV edits within the selected synthetic label definition."""
     if not active_dir.exists():
         return {}
     expected = {str(index): name for index, name in enumerate(LABELS)}
     if _json(active_dir/'labels.json') != expected:
-        raise ValueError('The active dataset uses custom class definitions. This preprocessing recipe is synthetic four-class; select the matching label workflow before rebuilding.')
+        raise ValueError(f'The active dataset uses different class definitions. This preprocessing recipe uses {len(LABELS)} synthetic classes; select the matching label workflow before rebuilding.')
     from Dataset.Preprocessing.fourclass_data import load_manifest
     load_manifest(active_dir)
     original = {row['sample_id']: row for row in _json(active_dir/'samples.json')}
@@ -79,7 +79,7 @@ def _manual_overrides(active_dir):
                 generated = original[row['sample_id']]
                 index = int(row['label_index'])
                 if not 0 <= index < len(LABELS) or row['label'] != LABELS[index]:
-                    raise ValueError(f"{path}: label/index does not match the four-class mapping")
+                    raise ValueError(f"{path}: label/index does not match the configured {len(LABELS)}-class mapping")
                 if row['label'] != generated['label'] or index != int(generated['label_index']):
                     result[_sample_key(generated)] = {
                         'label': row['label'], 'label_index': index,
@@ -126,6 +126,8 @@ def _preserve_overrides(dataset_dir, overrides):
                 compared.add(pair)
             row['label'] = override['label']
             row['label_index'] = override['label_index']
+            if 'quality_level' in row:
+                row['quality_level'] = int(override['label_index']) + 1
             row['label_origin'] = 'manual_csv_override_preserved'
             applied += 1
         with path.open('w', encoding='utf-8-sig', newline='') as handle:
@@ -180,14 +182,15 @@ def _prepare_versioned_dataset(data_dir=DEFAULT_DATA_DIR, split_csv=DEFAULT_SPLI
     frame_counts = {row['recording_id']: row['frame_count'] for row in records}
     base_counts = {split: sum(frame_counts[row['recording_id']]//220500 for row in plan['assignments'] if row['split'] == split)
                    for split in SPLITS}
-    report = {'schema_version': 1, 'label_mode': 'synthetic_fourclass',
+    report = {'schema_version': 1, 'label_mode': f'synthetic_{len(LABELS)}class',
+              'num_classes': len(LABELS), 'class_names': list(LABELS), 'original_label': ORIGINAL_LABEL,
               'raw_data_dir': str(data_dir), 'recording_count': len(records),
               'new_recordings': plan['new_recordings'], 'assignments': plan['assignments'],
               'source_groups': plan['source_groups'], 'new_source_split': new_source_split,
-              'base_split_counts': base_counts, 'split_counts': {key: value*4 for key, value in base_counts.items()},
+              'base_split_counts': base_counts, 'split_counts': {key: value*len(LABELS) for key, value in base_counts.items()},
               'short_tail_count': sum(row['frame_count'] % 220500 != 0 for row in records),
               'manual_override_count': len(overrides), 'previous_active_data_dir': str(active_dir),
-              'active_pointer': str(pointer_path), 'label_assumption': 'Original recordings are good by the selected synthetic-demo convention, not inferred from event quality scores.'}
+              'active_pointer': str(pointer_path), 'label_assumption': f'Original recordings are {ORIGINAL_LABEL} by the selected synthetic-demo convention, not inferred from event quality scores.'}
     old_report_path = active_dir.parent/'preparation.json'
     previous = _json(old_report_path) if old_report_path.is_file() else None
     unchanged = (previous is not None and previous.get('status') == 'prepared'
@@ -279,7 +282,7 @@ def main(argv=None):
     output_options.add_argument('--output-dir', type=Path, help='Fixed generated folder; default: Dataset/Processed_5s; replaced on each successful run')
     output_options.add_argument('--versions-dir', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--pointer', type=Path, help='Default: Preprocessing/current_dataset.json')
-    parser.add_argument('--config', type=Path, default=DEFAULT_RECIPE, help='Synthetic four-class generation recipe')
+    parser.add_argument('--config', type=Path, default=DEFAULT_RECIPE, help=f'Synthetic {len(LABELS)}-class generation recipe')
     parser.add_argument('--new-source-split', choices=SPLITS, default='train')
     parser.add_argument('--dry-run', action='store_true', help='Show discovery and assignments without writing any files')
     parser.add_argument('--force', action='store_true', help=argparse.SUPPRESS)
@@ -299,7 +302,7 @@ def main(argv=None):
         print(f'CSV: {Path(result["data_dir"])/"samples.csv"}')
         return 0
     print('-'*64)
-    print('Label mode: synthetic four-class; original recordings are assumed good.')
+    print(f'Label mode: synthetic {len(LABELS)}-class; original recordings are assumed {ORIGINAL_LABEL}.')
     display = {key: result[key] for key in ('status', 'recording_count', 'new_recordings',
                      'base_split_counts', 'split_counts', 'short_tail_count', 'manual_override_count',
                      'data_dir', 'version_dir')}

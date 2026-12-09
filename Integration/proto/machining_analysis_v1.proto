@@ -65,7 +65,7 @@ message ModelDiagnostics {
   // Presence distinguishes unknown provenance from an explicit false value.
   optional bool synthetic_only = 1;
   optional bool confidence_calibrated = 2;
-  bool cnc_context_used_by_model = 3; // False for the current raw-waveform models.
+  bool cnc_context_used_by_model = 3; // True when the selected model takes CNC context features.
   string label_semantics = 4;
   optional bool deployment_mapping_verified = 5;
   optional bool diagnostic_only = 6;
@@ -103,6 +103,14 @@ message CncContext {
   optional double spindle_speed_rpm = 6;
   optional double feed_rate_mm_per_min = 7;
   map<string, string> attributes = 8; // Bounded metadata, never classifier features.
+  optional double feed_adjustment_percent = 9;
+  optional double spindle_adjustment_percent = 10;
+  optional string part_material = 11;
+  optional string machining_strategy = 12;
+  optional string tool_type = 13;
+  optional double tool_diameter_mm = 14;
+  optional uint32 tool_flutes = 15;
+  optional string operation = 16;
 }
 
 message ContextEvent {
@@ -165,6 +173,9 @@ message SegmentResult {
   optional double inference_duration_ms = 19;
   optional double queue_wait_ms = 20;
   google.protobuf.Timestamp server_completed_at_utc = 21;
+  // One-based IDs in the agreed band table. Omit until a recommendation exists.
+  optional uint32 recommended_feed_band = 22;
+  optional uint32 recommended_spindle_band = 23;
 }
 
 message StreamConfig {

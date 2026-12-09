@@ -20,12 +20,11 @@ from torch.utils.data import Dataset
 from .active_dataset import LEGACY_DATA_DIR, resolve_dataset_dir
 
 
-CLASS_NAMES = ('excellent', 'good', 'sufficient', 'bad', 'very_bad', 'broken')
+CLASS_NAMES = ('Non-conforming', 'Deficient', 'Conforming', 'Good', 'Excellent')
 VALID_FRAMES = 220500
 SAMPLE_RATE = 44100
 FS = SAMPLE_RATE
 CHANNELS = 2
-CHANNEL_NAMES = ('sound', 'vibration')
 DEFAULT_DATA_DIR = LEGACY_DATA_DIR
 SPLITS = ('train', 'val', 'test')
 STRING_FIELDS = ('sample_id', 'base_sample_id', 'recording_id', 'source_recording_id', 'split', 'label', 'wav_file')
@@ -188,6 +187,77 @@ def load_manifest(data_dir=None, valid_frames=VALID_FRAMES, *, csv_path=None):
     return rows
 
 
+def _score_name(score):
+    return str(int(score)) if score.is_integer() else str(score)
+
+
+def load_recorded_quality(data_dir=None, valid_frames=VALID_FRAMES, *, csv_path=None):
+    """Use stable, manually rated machining windows from the original-segment index."""
+    data_dir = resolve_dataset_dir(data_dir)
+    csv_path = data_dir/'segments.csv' if csv_path is None else Path(csv_path).expanduser().resolve()
+    selected = {split: [] for split in SPLITS}
+    required = {'is_full_segment', 'is_synthetic_signal', 'machine_state', 'machine_state_status',
+                'quality_score', 'quality_status', *INT_FIELDS, *FLOAT_FIELDS, *STRING_FIELDS}
+    required -= {'label', 'label_index'}
+    with csv_path.open(encoding='utf-8-sig', newline='') as handle:
+        reader = csv.DictReader(handle)
+        missing = required - set(reader.fieldnames or ())
+        if missing:
+            raise ValueError(f'{csv_path}: recorded quality CSV is missing columns: {", ".join(sorted(missing))}')
+        for row in reader:
+            split = (row['split'] or '').strip()
+            if split == 'exclude':
+                continue
+            if split not in selected:
+                raise ValueError(f'{csv_path}:{reader.line_num}: invalid split {split!r}')
+            if ((row['is_full_segment'] or '').strip().lower() != 'true'
+                    or (row['is_synthetic_signal'] or '').strip().lower() != 'false'
+                    or row['machine_state'] != 'machining'
+                    or row['machine_state_status'] != 'annotated_constant'
+                    or row['quality_status'] != 'annotated_constant'):
+                continue
+            raw_score = (row['quality_score'] or '').strip()
+            if not raw_score:
+                continue
+            try:
+                score = float(raw_score)
+            except ValueError as exc:
+                raise ValueError(f'{csv_path}:{reader.line_num}: quality_score must be numeric') from exc
+            if not math.isfinite(score):
+                raise ValueError(f'{csv_path}:{reader.line_num}: quality_score must be finite')
+            row['split'] = split
+            selected[split].append((row, score))
+
+    grades = {split: sorted({score for _, score in subset}) for split, subset in selected.items()}
+    if len(grades['train']) < 2 or any(not subset for subset in selected.values()):
+        coverage = '; '.join(f'{split}={len(selected[split])} (grades: '
+                             f'{", ".join(map(_score_name, grades[split])) or "none"})' for split in SPLITS)
+        raise ValueError('Recorded quality training requires at least two grades in train and '
+                         f'nonempty train/val/test splits. Eligible original machining windows: {coverage}.')
+    names = [_score_name(score) for score in grades['train']]
+    index_by_score = {score: index for index, score in enumerate(grades['train'])}
+    rows = []
+    seen_ids, seen_bases, seen_paths = set(), set(), set()
+    source_splits = {}
+    for split, subset in selected.items():
+        for raw, score in subset:
+            if score not in index_by_score:
+                raise ValueError(f"{raw['sample_id']}: recorded grade {_score_name(score)} in {split} is absent from train")
+            index = index_by_score[score]
+            row = _canonical_row({**raw, 'label': names[index], 'label_index': index}, valid_frames, names)
+            path = _wav_path(data_dir, row['wav_file'])
+            if row['sample_id'] in seen_ids or row['base_sample_id'] in seen_bases or path in seen_paths:
+                raise ValueError(f"{row['sample_id']}: duplicate recorded sample, base sample or WAV")
+            source = row['source_recording_id']
+            if source_splits.setdefault(source, split) != split:
+                raise ValueError(f'{source}: source_recording_id appears across train/val/test splits')
+            seen_ids.add(row['sample_id'])
+            seen_bases.add(row['base_sample_id'])
+            seen_paths.add(path)
+            rows.append(row)
+    return names, rows
+
+
 def read_wav(path, expected_frames=None):
     """Read a stereo PCM16 WAV as float32 raw counts without amplitude scaling."""
     path = Path(path)
@@ -224,10 +294,7 @@ def fit_normalizer(data_dir, train_rows):
 
 def prepare_signal(pcm, normalizer, input_length, valid_frames=VALID_FRAMES):
     """Normalize every valid frame, then append normalized zero for CNN alignment."""
-    allowed = {
-        model_input_length('LSTM-VAE', valid_frames),
-        model_input_length('CNN1D-VAE', valid_frames)
-    }
+    allowed = {model_input_length('LSTM-VAE', valid_frames), model_input_length('CNN1D-VAE', valid_frames)}
     if input_length not in allowed:
         raise ValueError('input_length must equal valid_frames or its next multiple of 64')
     values = np.asarray(pcm)
@@ -248,30 +315,24 @@ def prepare_signal(pcm, normalizer, input_length, valid_frames=VALID_FRAMES):
 
 
 class RawFourClassDataset(Dataset):
-    """Lazy WAV samples with optional normalized CNC vectors.
+    """Lazy CSV-indexed WAV samples with optional pre-encoded context."""
 
-    Without ``context_vectors`` the legacy item is ``(signal, label)``. With
-    it, the multimodal item is ``(signal, context, label)``.
-    """
-
-    def __init__(self, data_dir, rows, normalizer, input_length, valid_frames=VALID_FRAMES,
-                 context_vectors=None):
+    def __init__(self, data_dir, rows, normalizer, input_length, valid_frames=VALID_FRAMES, *,
+                 class_names=None, context_vectors=None):
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.rows = list(rows)
         self.normalizer = normalizer
         self.input_length = input_length
         self.valid_frames = valid_frames
-        self.context_vectors = context_vectors
-        self.class_names = load_class_names(self.data_dir)
+        self.class_names = load_class_names(self.data_dir) if class_names is None else tuple(class_names)
         if any(not 0 <= row['label_index'] < len(self.class_names) or
                row['label'] != self.class_names[row['label_index']] for row in self.rows):
-            raise ValueError('Dataset row labels do not match labels.json')
+            raise ValueError('Dataset row labels do not match the class mapping')
         if input_length not in {model_input_length('CNN1D-VAE', valid_frames), model_input_length('LSTM-VAE', valid_frames)}:
             raise ValueError('input_length must preserve the complete valid signal with only stride-alignment padding')
-        if context_vectors is not None:
-            missing = [row['sample_id'] for row in self.rows if row['sample_id'] not in context_vectors]
-            if missing:
-                raise ValueError(f'Missing CNC context for sample_id: {missing[0]}')
+        self.context_vectors = None if context_vectors is None else list(context_vectors)
+        if self.context_vectors is not None and len(self.context_vectors) != len(self.rows):
+            raise ValueError('Each dataset row must have exactly one context vector')
 
     def __len__(self):
         return len(self.rows)
@@ -280,8 +341,7 @@ class RawFourClassDataset(Dataset):
         row = self.rows[index]
         _, pcm = read_wav(_wav_path(self.data_dir, row['wav_file']), expected_frames=self.valid_frames)
         signal = prepare_signal(pcm, self.normalizer, self.input_length, self.valid_frames)
-        label = torch.tensor(row['label_index'], dtype=torch.long)
-        if self.context_vectors is None:
-            return torch.from_numpy(signal), label
-        context = np.asarray(self.context_vectors[row['sample_id']], dtype=np.float32)
-        return torch.from_numpy(signal), torch.from_numpy(np.ascontiguousarray(context)), label
+        sample = torch.from_numpy(signal), torch.tensor(row['label_index'], dtype=torch.long)
+        if self.context_vectors is not None:
+            return *sample, torch.as_tensor(self.context_vectors[index], dtype=torch.float32)
+        return sample

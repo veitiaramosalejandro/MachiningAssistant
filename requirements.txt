@@ -1,5 +1,2 @@
 -r CNN1D-VAE/requirements_msm.txt
 -r LSTM-VAE/requirements_msm.txt
-grpcio>=1.70,<2
-grpcio-tools>=1.70,<2
-psycopg[binary]>=3.2,<4

@@ -24,7 +24,7 @@ def entrypoint(tmp_path, monkeypatch):
                 'data_dir': str(output_dir), 'version_dir': None,
                 'output_mode': 'replace', 'recording_count': 3, 'new_recordings': [],
                 'base_split_counts': {'train': 1, 'val': 1, 'test': 1, 'exclude': 0},
-                'split_counts': {'train': 4, 'val': 4, 'test': 4, 'exclude': 0},
+                'split_counts': {'train': 5, 'val': 5, 'test': 5, 'exclude': 0},
                 'short_tail_count': 0, 'manual_override_count': 0,
                 'csv_path': str(Path(output_dir)/'samples.csv'), 'would_rebuild': True}
 
