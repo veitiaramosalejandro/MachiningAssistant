@@ -897,6 +897,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ffmpeg", default=DEFAULT_FFMPEG, help="FFmpeg executable used for each RTSP session")
     parser.add_argument("--audio-transport", choices=("tcp", "udp"), default="tcp")
     parser.add_argument("--audio-chunk-ms", type=int, default=DEFAULT_AUDIO_CHUNK_MS)
+    parser.add_argument("--model", choices=("cnn", "lstm"), help="Classification model to load for socket windows")
+    parser.add_argument("--checkpoint", type=Path, help="Classification checkpoint used for live socket inference")
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--threads", type=int, default=1, help="PyTorch CPU thread count when a model is loaded")
     parser.add_argument(
         "--training-root",
         type=Path,
@@ -923,7 +927,24 @@ async def _run_server(args: argparse.Namespace) -> None:
         sys.path.insert(0, str(PROJECT_ROOT))
     from Integration.socket_training_bridge import SocketTrainingBridge
 
-    bridge = SocketTrainingBridge(args.training_root, print, transport=args.audio_transport)
+    if (args.model is None) != (args.checkpoint is None):
+        raise ValueError("--model and --checkpoint must be provided together")
+    if args.threads < 1:
+        raise ValueError("--threads must be positive")
+    if args.checkpoint is not None:
+        args.checkpoint = args.checkpoint.expanduser().resolve()
+        if not args.checkpoint.is_file():
+            raise FileNotFoundError(f"Checkpoint file not found: {args.checkpoint}")
+        import torch
+        torch.set_num_threads(args.threads)
+    bridge = SocketTrainingBridge(
+        args.training_root,
+        print,
+        transport=args.audio_transport,
+        model=args.model,
+        checkpoint=args.checkpoint,
+        device=args.device,
+    )
     server = MachiningMonitorSocketServer(
         host=args.host,
         port=args.port,
@@ -936,7 +957,7 @@ async def _run_server(args: argparse.Namespace) -> None:
         on_initial_context=bridge.on_initial_context,
         on_data=bridge.on_data,
         on_stop=bridge.on_stop,
-        on_audio=bridge.on_audio,
+        on_audio=bridge.on_audio_async,
         logger=print,
     )
     try:
@@ -951,7 +972,7 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.run(_run_server(args))
     except KeyboardInterrupt:
         print("MachiningMonitor Analyzer socket stopped.")
-    except (FileNotFoundError, OSError, ssl.SSLError) as exc:
+    except (FileNotFoundError, OSError, ssl.SSLError, ValueError) as exc:
         print(
             "No se pudo iniciar el servidor TLS: " + str(exc) +
             "\nGenere el certificado con: "

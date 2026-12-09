@@ -91,6 +91,27 @@ python main.py --mode infer --input-mode stream --model cnn --device auto --chec
 
 两种方式都会处理全部完整窗口，结束时不足5秒的尾部仅报告、不分类。`main.py --mode infer` 默认使用分类任务和 `file` 输入；模型仅加载一次。选择 `--model lstm` 时需提供对应的LSTM分类权重。流式默认按录音时间回放，`--no-realtime` 可快速回放。
 
+## MachiningMonitor socket + CNN1D-VAE
+
+El receptor TLS de `Integration/machining_monitor_socket.py` puede cargar un
+checkpoint de clasificación residente y consumir el audio RTSP que inicia
+MachiningMonitor. El modo `monitor-socket` de `main.py` reúne ambos pasos:
+
+```powershell
+& .venv\Scripts\python.exe main.py `
+  --mode monitor-socket `
+  --model cnn `
+  --checkpoint models\cnn-quality-demo.pt `
+  --device cpu
+```
+
+Cada ventana completa de cinco segundos se conserva en `audio_windows/` y se
+clasifica con `StreamingClassifier`. Las predicciones se escriben en
+`live_predictions.jsonl`; `aligned_training.jsonl` conserva el audio y el
+contexto observado para una posterior preparación de datos. El servicio no
+entrena automáticamente ni usa `event.quality` como etiqueta: el entrenamiento
+requiere anotaciones de inspección aprobadas y un dataset separado.
+
 默认设备为 `--device auto`：启动时实际执行一次 CUDA 分配、矩阵计算和同步，成功后使用 GPU，否则说明原因并回退 CPU。`--device cpu` 固定使用 CPU，`--device cuda` 则要求 CUDA 检查通过，失败会直接报告错误。训练入口、推理入口、独立模拟脚本和分类验证脚本都接受这三个选择。日志及 JSON 结果中的 `device` 记录实际使用的设备。
 
 已有权重会先读入 CPU，再将模型和输入移到选定设备；类别和归一化仍来自同一权重文件。自动回退仅发生在最开始的设备检查阶段，后续模型错误或显存不足不会被悄悄转换成 CPU 运行。跨设备、跨运行库的计算不保证逐位一致，训练续跑也不保证与原设备产生完全相同的轨迹。

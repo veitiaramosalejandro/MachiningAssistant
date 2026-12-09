@@ -2,8 +2,31 @@ import json
 
 import pytest
 
-from Integration.socket_training_bridge import WINDOW_BYTES, SocketTrainingBridge
+from Integration.socket_training_bridge import WINDOW_BYTES, WINDOW_FRAMES, SAMPLE_RATE_HZ, SocketTrainingBridge
 from Integration.rtsp_cnc_metadata import build_stream_feature_vector
+
+
+class _FakeSocketPredictor:
+    sample_rate = SAMPLE_RATE_HZ
+    valid_frames = WINDOW_FRAMES
+    model_family = "CNN1D-VAE"
+    class_names = ["good", "bad"]
+    context_schema = None
+    device = "cpu"
+
+    def predict_pcm(self, pcm, *, sample_rate, context=None):
+        assert sample_rate == SAMPLE_RATE_HZ
+        assert pcm.shape == (WINDOW_FRAMES, 2)
+        return {
+            "task": "classification",
+            "predicted_class_index": 0,
+            "predicted_label": "good",
+            "quality_label": "good",
+            "confidence": 0.75,
+            "class_probabilities": {"good": 0.75, "bad": 0.25},
+            "start_s": 0.0,
+            "end_s": 5.0,
+        }
 
 
 def test_machining_monitor_context_is_prepared_for_rtsp_training(tmp_path):
@@ -99,6 +122,30 @@ def test_initial_context_persistence_is_idempotent_and_rejects_conflicts(tmp_pat
     conflict["context"] = {"programName": "OTHER.NC"}
     with pytest.raises(ValueError, match="conflicting initial context revision"):
         bridge.on_initial_context(conflict)
+
+
+def test_socket_bridge_runs_loaded_classifier_for_each_complete_window(tmp_path):
+    bridge = SocketTrainingBridge(
+        tmp_path,
+        lambda _message: None,
+        predictor=_FakeSocketPredictor(),
+    )
+    session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
+    bridge.on_start({
+        "sessionId": session_id,
+        "url": "rtsp://127.0.0.1:8555/audio",
+        "origin": "Driver",
+    })
+
+    bridge.on_audio({"sessionId": session_id, "pcm16le": b"\x00" * WINDOW_BYTES})
+
+    predictions = (tmp_path / session_id / "live_predictions.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(predictions) == 1
+    row = json.loads(predictions[0])
+    assert row["predicted_label"] == "good"
+    assert row["model_family"] == "CNN1D-VAE"
+    assert row["input_mode"] == "machining_monitor_socket"
+    assert bridge.status(session_id)["predictions"] == 1
 
 
 def test_existing_active_session_is_restored_without_duplicate_initial_context(tmp_path):

@@ -8,7 +8,9 @@ features are present and numeric.
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 import os
 from pathlib import Path
 import threading
@@ -17,6 +19,10 @@ import time
 import wave
 from typing import Any
 
+import numpy as np
+
+from Dataset.Preprocessing.quality_context import ContextTimeline
+from classification_streaming import StreamingClassifier
 from Integration.rtsp_cnc_metadata import STREAM_FEATURE_NAMES, build_stream_feature_vector
 
 
@@ -147,16 +153,126 @@ def _stream_context_from_socket_context(raw: object, *, session_id: str, sequenc
     return candidate
 
 
+def _model_context_from_socket_context(raw: object) -> dict[str, Any]:
+    """Keep the observed CNC context in the shape used by the CNN encoder.
+
+    This is a key-name adapter only. It never supplies defaults or converts
+    quality annotations into model features. Missing values remain missing and
+    are handled by the checkpoint's saved context encoder.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("socket Context must be an object")
+
+    def value(mapping: object, name: str) -> Any:
+        if not isinstance(mapping, dict):
+            return None
+        return mapping.get(name, mapping.get(name[:1].lower() + name[1:]))
+
+    result: dict[str, Any] = {}
+    for name in ("Machine", "Operator", "Work", "Part", "PartMaterial", "Operation", "Notes", "Strategy"):
+        item = value(raw, name)
+        if item is not None:
+            result[name] = item
+
+    source_tool = value(raw, "Tool")
+    if isinstance(source_tool, dict):
+        tool = {}
+        for name in ("Tool", "Type", "Material", "HeightMm", "DiameterMm", "CornerRadiusMm", "Flutes",
+                     "RemainingUsePercent", "UsageTimeAtProgramStartMinutes"):
+            item = value(source_tool, name)
+            if item is not None:
+                tool[name] = item
+        if tool:
+            result["Tool"] = tool
+
+    source_parameters = value(raw, "Parameters")
+    if isinstance(source_parameters, dict):
+        parameters: dict[str, Any] = {}
+        for group, names in (
+            ("SpindleSpeed", ("ProgrammedRpm", "AdjustmentPercent", "AdjustedRpm")),
+            ("FeedRate", ("ProgrammedMmPerMin", "AdjustmentPercent", "AdjustedMmPerMin")),
+        ):
+            source_group = value(source_parameters, group)
+            if isinstance(source_group, dict):
+                normalized = {
+                    name: item for name in names
+                    if (item := value(source_group, name)) is not None
+                }
+                if normalized:
+                    parameters[group] = normalized
+        if parameters:
+            result["Parameters"] = parameters
+    return result
+
+
 class SocketTrainingBridge:
     """One persisted capture/training session per Analyzer socket session."""
 
-    def __init__(self, root: Path, logger, *, transport: str = "tcp") -> None:
+    def __init__(
+        self,
+        root: Path,
+        logger,
+        *,
+        transport: str = "tcp",
+        model: str | None = None,
+        checkpoint: Path | None = None,
+        device: str = "auto",
+        predictor: Any | None = None,
+    ) -> None:
+        if predictor is not None and (model is not None or checkpoint is not None):
+            raise ValueError("Use predictor or model/checkpoint, not both")
+        if (model is None) != (checkpoint is None):
+            raise ValueError("model and checkpoint must be provided together")
         self.root = root.expanduser().resolve()
         self.logger = logger
         self.transport = transport
+        self.model_id = model
+        self.checkpoint = checkpoint.expanduser().resolve() if checkpoint is not None else None
+        if self.checkpoint is not None and not self.checkpoint.is_file():
+            raise FileNotFoundError(f"Checkpoint file not found: {self.checkpoint}")
+        if predictor is not None:
+            self.predictor = predictor
+        elif model is not None and self.checkpoint is not None:
+            from model_registry import load_runtime
+
+            runtime = load_runtime(model, self.checkpoint, "classification", device=device)
+            self.predictor = runtime.engine
+        else:
+            self.predictor = None
+        if self.predictor is not None:
+            if getattr(self.predictor, "sample_rate", SAMPLE_RATE_HZ) != SAMPLE_RATE_HZ:
+                raise ValueError("Socket model must consume 44100 Hz audio")
+            if getattr(self.predictor, "valid_frames", WINDOW_FRAMES) != WINDOW_FRAMES:
+                raise ValueError("Socket model must consume complete five-second windows")
         self._lock = threading.RLock()
         self._sessions: dict[str, dict[str, Any]] = {}
         self._initial_context_payloads: dict[str, dict[str, str]] = {}
+
+    def _new_model_streamer(self, session_id: str) -> StreamingClassifier | None:
+        if self.predictor is None:
+            return None
+        context_provider = None
+        if getattr(self.predictor, "context_schema", None):
+            context_provider = lambda start, end: self._model_context_for_window(session_id, start, end)
+        return StreamingClassifier(self.predictor, context_provider=context_provider)
+
+    def _model_context_for_window(self, session_id: str, start: float, end: float) -> dict[str, Any]:
+        job = self._sessions.get(session_id)
+        entries = [] if job is None else list(job.get("_model_contexts", []))
+        if not entries:
+            return {}
+        entries.sort(key=lambda item: item["position_seconds"])
+        timeline = ContextTimeline(
+            tuple(item["position_seconds"] for item in entries),
+            tuple(item["context"] for item in entries),
+        )
+        return timeline.for_prediction_window(start, end)
+
+    def _public_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        return {
+            key: value for key, value in job.items()
+            if key != "pending_audio" and not key.startswith("_")
+        }
 
     def on_start(self, payload: dict[str, Any]) -> str:
         session_id = str(payload["sessionId"])
@@ -226,9 +342,28 @@ class SocketTrainingBridge:
                 "quality_labels": [],
                 "quality_label_scores": {},
                 "metadata_snapshots": 0,
+                "predictions": 0,
+                "last_prediction": None,
+                "model_error": None,
                 "pending_audio": bytearray(),
+                "_model_contexts": [],
+                "_model_streamer": None,
             }
+            if self.predictor is not None:
+                job["model_id"] = self.model_id
+                job["checkpoint_file"] = str(self.checkpoint)
+                job["model_family"] = getattr(self.predictor, "model_family", "CNN1D-VAE")
+                job["model_class_names"] = list(getattr(self.predictor, "class_names", ()))
+                job["model_device"] = str(getattr(self.predictor, "device", "unknown"))
+                job["model_context_used"] = bool(getattr(self.predictor, "context_schema", None))
+                job["checkpoint_contract"] = {
+                    **job["checkpoint_contract"],
+                    "model_family": job["model_family"],
+                    "class_names": job["model_class_names"],
+                    "context_used_by_model": job["model_context_used"],
+                }
             Path(job["audio_windows_output"]).mkdir(parents=True, exist_ok=True)
+            job["_model_streamer"] = self._new_model_streamer(session_id)
             self._sessions[session_id] = job
             self._initial_context_payloads[session_id] = {}
             self._write_status(job)
@@ -284,8 +419,11 @@ class SocketTrainingBridge:
             "metadata_return_code": None,
             "stop_received": False,
             "stop_received_at": None,
+            "_model_contexts": [],
+            "_model_streamer": None,
         })
         job.pop("stopped_at", None)
+        job["_model_streamer"] = self._new_model_streamer(session_id)
         return job
 
     @staticmethod
@@ -370,6 +508,20 @@ class SocketTrainingBridge:
             else:
                 raw_context = None
             if isinstance(raw_context, dict):
+                position = payload.get("positionSeconds")
+                if (
+                    isinstance(position, (int, float))
+                    and not isinstance(position, bool)
+                    and math.isfinite(float(position))
+                    and float(position) >= 0
+                ):
+                    # Keep the model context even when the independent RTSP
+                    # feature contract is incomplete. The two contracts are
+                    # intentionally validated separately.
+                    job["_model_contexts"].append({
+                        "position_seconds": float(position),
+                        "context": _model_context_from_socket_context(raw_context),
+                    })
                 try:
                     context = _stream_context_from_socket_context(
                         raw_context, session_id=session_id, sequence=int(payload["sequence"])
@@ -402,6 +554,35 @@ class SocketTrainingBridge:
             pending.extend(bytes(pcm))
             job["audio_chunks"] = int(job["audio_chunks"]) + 1
             job["audio_bytes_received"] = int(job["audio_bytes_received"]) + len(pcm)
+            model_streamer = job.get("_model_streamer")
+            if model_streamer is not None:
+                try:
+                    values = np.frombuffer(bytes(pcm), dtype="<i2")
+                    if values.size % CHANNELS:
+                        raise ValueError("socket audio chunk is not an integral number of stereo frames")
+                    model_results = model_streamer.push(
+                        values.reshape(-1, CHANNELS), sample_rate=SAMPLE_RATE_HZ
+                    )
+                    for result in model_results:
+                        prediction = {
+                            **result,
+                            "session_id": session_id,
+                            "input_mode": "machining_monitor_socket",
+                            "model_id": self.model_id,
+                            "model_family": getattr(self.predictor, "model_family", "CNN1D-VAE"),
+                            "checkpoint_file": str(self.checkpoint),
+                            "context_alignment": (
+                                "source_position_seconds_best_effort"
+                                if getattr(self.predictor, "context_schema", None)
+                                else "not_used_by_checkpoint"
+                            ),
+                        }
+                        _json_line(Path(job["output"]), prediction)
+                        job["predictions"] = int(job.get("predictions", 0)) + 1
+                        job["last_prediction"] = prediction
+                except Exception as exc:
+                    job["model_error"] = type(exc).__name__
+                    self.logger(f"Socket model inference failed for session {session_id}: {type(exc).__name__}")
             while len(pending) >= WINDOW_BYTES:
                 payload = bytes(pending[:WINDOW_BYTES])
                 del pending[:WINDOW_BYTES]
@@ -454,13 +635,13 @@ class SocketTrainingBridge:
             job = self._sessions.get(session_id)
             if job is None:
                 raise FileNotFoundError("No existe la sesión de entrenamiento del socket")
-            return {key: value for key, value in job.items() if key != "pending_audio"}
+            return self._public_job(job)
 
     def active(self) -> dict[str, Any] | None:
         with self._lock:
             for job in reversed(list(self._sessions.values())):
                 if job.get("status") not in {"stopped", "completed"}:
-                    return {key: value for key, value in job.items() if key != "pending_audio"}
+                    return self._public_job(job)
         return None
 
     @staticmethod
@@ -472,10 +653,9 @@ class SocketTrainingBridge:
             host += f":{parsed.port}"
         return urlunsplit((parsed.scheme, host, parsed.path, parsed.query, ""))
 
-    @staticmethod
-    def _write_status(job: dict[str, Any]) -> None:
+    def _write_status(self, job: dict[str, Any]) -> None:
         path = Path(job["metadata_output"])
-        safe = {key: value for key, value in job.items() if key != "pending_audio"}
+        safe = self._public_job(job)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary_name: str | None = None
         try:
@@ -500,6 +680,10 @@ class SocketTrainingBridge:
                     Path(temporary_name).unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    async def on_audio_async(self, chunk: dict[str, Any]) -> None:
+        """Keep synchronous file/model work outside the socket event loop."""
+        await asyncio.to_thread(self.on_audio, chunk)
 
 
 __all__ = ["SocketTrainingBridge"]

@@ -63,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
             "  python main.py --mode infer --input-mode stream --model lstm --checkpoint /path/to/best.pt --wav /path/to/recording.wav\n"
             "  python main.py --mode infer --input-mode rtsp --model cnn --checkpoint /path/to/best.pt --rtsp-url rtsp://HOST:8554/audio\n"
             "  python main.py --mode infer --input-mode rtsp --rtsp-config Integration/rtsp_streams.example.json\n"
+            "  python main.py --mode monitor-socket --model cnn --checkpoint models/cnn-quality-demo.pt\n"
             "  python main.py --mode train --model cnn --epochs 3\n"
             "  python main.py --mode train --model both --epochs 3\n"
             "  python main.py --mode train --model cnn --epochs 200 --eval-every 20\n"
@@ -73,7 +74,7 @@ def main(argv: list[str] | None = None) -> int:
             "In PyCharm, run main.py and enter the desired mode, model, and file options in Parameters."
         ),
     )
-    parser.add_argument("--mode", choices=["train", "infer", "predict", "stream"], default="train",
+    parser.add_argument("--mode", choices=["train", "infer", "predict", "stream", "monitor-socket"], default="train",
                         help="train: fit weights (default); infer: predict with file or stream input; predict/stream: legacy commands")
     parser.add_argument("--input-mode", choices=["file", "stream", "rtsp"],
                         help="Infer only: file processes a WAV (default); stream replays a WAV; rtsp receives live network audio")
@@ -111,6 +112,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="RTSP only: stop after this many seconds without decoded audio (default 10)")
     parser.add_argument("--ffmpeg",
                         help="RTSP only: FFmpeg executable name or path (default ffmpeg)")
+    parser.add_argument("--host", help="MachiningMonitor socket bind address (monitor-socket only)")
+    parser.add_argument("--port", type=int, help="MachiningMonitor socket TLS port (monitor-socket only)")
+    parser.add_argument("--certificate", type=Path, help="Analyzer TLS certificate (monitor-socket only)")
+    parser.add_argument("--private-key", type=Path, help="Analyzer TLS private key (monitor-socket only)")
+    parser.add_argument("--training-root", type=Path, help="Socket capture root (monitor-socket only)")
+    parser.add_argument("--audio-transport", choices=("tcp", "udp"), help="RTSP transport used by the socket worker")
+    parser.add_argument("--audio-chunk-ms", type=int, help="Socket RTSP chunk size in milliseconds")
+    parser.add_argument("--threads", type=int, help="PyTorch thread count for monitor-socket")
     parser.add_argument("--output", type=Path,
                         help="Legacy prediction/reconstruction: exact output JSON/JSONL path; classification infer uses --output-dir")
     parser.add_argument("--max-windows", type=int,
@@ -128,6 +137,34 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 0
     args, extra_arguments = parser.parse_known_args(arguments)
+    if args.mode == "monitor-socket":
+        if args.model not in ("cnn", "lstm"):
+            parser.error("monitor-socket requires --model cnn or --model lstm")
+        if args.checkpoint is None:
+            parser.error("monitor-socket requires --checkpoint")
+        if args.input_mode is not None or args.task not in (None, "classification"):
+            parser.error("monitor-socket accepts a classification checkpoint and no --input-mode")
+        if extra_arguments:
+            parser.error(f"Unknown monitor-socket options: {' '.join(extra_arguments)}")
+        checkpoint = project_path(args.checkpoint)
+        if not checkpoint.is_file():
+            parser.error(f"Checkpoint file not found: {checkpoint}")
+        socket_arguments = ["--model", args.model, "--checkpoint", str(checkpoint), "--device", args.device or "auto"]
+        for option, value in (
+            ("--host", args.host), ("--port", args.port), ("--certificate", args.certificate),
+            ("--private-key", args.private_key), ("--training-root", args.training_root),
+            ("--audio-transport", args.audio_transport), ("--audio-chunk-ms", args.audio_chunk_ms),
+            ("--threads", args.threads),
+        ):
+            if value is not None:
+                socket_arguments.extend([option, str(project_path(value) if option in ("--certificate", "--private-key", "--training-root") else value)])
+        from Integration.machining_monitor_socket import main as socket_main
+        print(f"Socket model: {args.model}; checkpoint: {checkpoint}", flush=True)
+        return socket_main(socket_arguments)
+    if args.threads is not None:
+        # ``--threads`` predates monitor-socket and is forwarded to the
+        # selected inference/RTSP runner in the existing workflows.
+        extra_arguments.extend(["--threads", str(args.threads)])
     infer_requested = args.mode == 'infer'
     if args.input_mode is not None and not infer_requested:
         parser.error('--input-mode requires --mode infer.')
