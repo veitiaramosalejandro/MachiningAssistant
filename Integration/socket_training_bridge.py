@@ -156,6 +156,7 @@ class SocketTrainingBridge:
         self.transport = transport
         self._lock = threading.RLock()
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._initial_context_payloads: dict[str, dict[str, str]] = {}
 
     def on_start(self, payload: dict[str, Any]) -> str:
         session_id = str(payload["sessionId"])
@@ -218,6 +219,7 @@ class SocketTrainingBridge:
             }
             Path(job["audio_windows_output"]).mkdir(parents=True, exist_ok=True)
             self._sessions[session_id] = job
+            self._initial_context_payloads[session_id] = {}
             self._write_status(job)
         return "accepted"
 
@@ -228,7 +230,22 @@ class SocketTrainingBridge:
             job = self._sessions.get(session_id)
             if job is None:
                 raise ValueError("socket training session does not exist")
+            revision_id = str(payload["revisionId"])
+            serialized = json.dumps(
+                payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+                allow_nan=False,
+            )
+            previous = self._initial_context_payloads.setdefault(session_id, {}).get(revision_id)
+            if previous is not None:
+                if previous != serialized:
+                    raise ValueError("conflicting initial context revision")
+                self._write_status(job)
+                return "initialContextAccepted"
             _json_line(Path(job["initial_context_output"]), payload)
+            self._initial_context_payloads[session_id][revision_id] = serialized
             job["initial_context_revisions"] = int(job.get("initial_context_revisions", 0)) + 1
             self._write_status(job)
         return "initialContextAccepted"
@@ -338,6 +355,7 @@ class SocketTrainingBridge:
                 job["stop_received_at"] = time.time()
                 job["stopped_at"] = time.time()
                 self._write_status(job)
+            self._initial_context_payloads.pop(session_id, None)
         return "stopped"
 
     def status(self, session_id: str) -> dict[str, Any]:

@@ -18,6 +18,7 @@ import asyncio
 import argparse
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 import inspect
 import json
 import math
@@ -47,6 +48,23 @@ Payload: TypeAlias = dict[str, Any]
 HandlerResult: TypeAlias = str | Payload
 MessageHandler: TypeAlias = Callable[[Payload], HandlerResult | Awaitable[HandlerResult]]
 AudioChunkHandler: TypeAlias = Callable[[Payload], None | Awaitable[None]]
+
+
+class _SocketRequestError(ValueError):
+    """A deterministic request rejection safe to expose in diagnostics."""
+
+    def __init__(self, category: str, reason: str) -> None:
+        super().__init__(reason)
+        self.category = category
+        self.reason = reason
+
+
+class _SocketHandlerError(RuntimeError):
+    """An application callback failed after protocol validation succeeded."""
+
+    def __init__(self, handler_type: str) -> None:
+        super().__init__(handler_type)
+        self.handler_type = handler_type
 
 
 def _audio_source_url(url: str, username: str, password: str) -> str:
@@ -475,6 +493,11 @@ def _validate_initial_context(payload: Payload) -> Payload:
     received_at = result.get("receivedAtUtc")
     if not isinstance(received_at, str) or not received_at or len(received_at) > 128:
         raise ValueError("receivedAtUtc must be a non-empty ISO-8601 string")
+    try:
+        parsed_received_at = received_at[:-1] + "+00:00" if received_at.endswith(("Z", "z")) else received_at
+        datetime.fromisoformat(parsed_received_at)
+    except ValueError as exc:
+        raise ValueError("receivedAtUtc must be a non-empty ISO-8601 string") from exc
     result["aiMode"] = _validate_ai_mode(result.get("aiMode", 1))
     return result
 
@@ -609,24 +632,48 @@ class MachiningMonitorSocketServer:
         task = asyncio.current_task()
         if task is not None:
             self._connections.add(task)
-        peer = writer.get_extra_info("peername")
         try:
             while True:
-                message = await read_message(reader)
-                response = await self._dispatch(message["type"], message["payload"])
-                writer.write(encode_message(ACCEPTED_MESSAGE_TYPE, message["requestId"], response))
-                await writer.drain()
+                message: dict[str, Any] | None = None
+                try:
+                    message = await read_message(reader)
+                except asyncio.IncompleteReadError as exc:
+                    if exc.partial:
+                        self._log_request(None, result="disconnected", reason="incomplete_frame")
+                    break
+                except (ConnectionError, OSError, ValueError, json.JSONDecodeError) as exc:
+                    self._log_request(None, result="rejected", reason=self._safe_protocol_reason(exc))
+                    break
+
+                try:
+                    response = await self._dispatch(message["type"], message["payload"])
+                except _SocketRequestError as exc:
+                    self._log_request(message, result="rejected", reason=exc.category)
+                    break
+                except _SocketHandlerError as exc:
+                    self._log_request(message, result="error", reason=f"handler_{exc.handler_type}")
+                    break
+                except ValueError:
+                    self._log_request(message, result="rejected", reason="validation_error")
+                    break
+                except Exception as exc:
+                    self._log_request(message, result="error", reason=f"internal_{type(exc).__name__}")
+                    break
+
+                try:
+                    writer.write(encode_message(ACCEPTED_MESSAGE_TYPE, message["requestId"], response))
+                    await writer.drain()
+                except (ConnectionError, OSError):
+                    self._log_request(message, result="disconnected", reason="response_write_failed")
+                    break
+                self._log_request(message, result="accepted", reason=str(response.get("state", "accepted")))
         except asyncio.IncompleteReadError as exc:
-            # A TLS client may probe the port and close before sending the
-            # first protocol frame.  This is a normal disconnect, not an
-            # unhandled server exception.  A partial frame is still reported
-            # because it can indicate a protocol or transport failure.
             if exc.partial:
-                self._logger(f"MachiningMonitor Analyzer socket ended with an incomplete frame for {peer}")
+                self._log_request(None, result="disconnected", reason="incomplete_frame")
         except asyncio.CancelledError:
             raise
-        except (ConnectionError, OSError, ValueError, json.JSONDecodeError) as exc:
-            self._logger(f"MachiningMonitor Analyzer socket closed for {peer}: {exc}")
+        except (ConnectionError, OSError) as exc:
+            self._log_request(None, result="disconnected", reason=self._safe_protocol_reason(exc))
         finally:
             writer.close()
             try:
@@ -635,6 +682,30 @@ class MachiningMonitorSocketServer:
                 pass
             if task is not None:
                 self._connections.discard(task)
+
+    def _log_request(self, message: Payload | None, *, result: str, reason: str) -> None:
+        message_type = message.get("type", "-") if isinstance(message, dict) else "-"
+        request_id = message.get("requestId", "-") if isinstance(message, dict) else "-"
+        payload = message.get("payload") if isinstance(message, dict) else None
+        session_id = payload.get("sessionId", "-") if isinstance(payload, dict) else "-"
+        revision_id = payload.get("revisionId", "-") if isinstance(payload, dict) else "-"
+        # self._logger(
+        #     "Analyzer request "
+        #     f"type={message_type} requestId={request_id} sessionId={session_id} "
+        #     f"revisionId={revision_id} result={result} reason={reason}"
+        # )
+
+    @staticmethod
+    def _safe_protocol_reason(exc: BaseException) -> str:
+        if isinstance(exc, asyncio.IncompleteReadError):
+            return "incomplete_frame"
+        if isinstance(exc, json.JSONDecodeError):
+            return "invalid_json"
+        if isinstance(exc, UnicodeDecodeError):
+            return "invalid_utf8"
+        if isinstance(exc, ValueError):
+            return "invalid_frame"
+        return "tls_or_transport_error"
 
     async def _dispatch(self, message_type: str, payload: Payload) -> Payload:
         await self._expire_sessions()
@@ -664,9 +735,12 @@ class MachiningMonitorSocketServer:
         handler = self._handlers[message_type]
         if handler is None:
             return {"sessionId": payload["sessionId"], "state": default_state}
-        result = handler(payload)
-        if inspect.isawaitable(result):
-            result = await result
+        try:
+            result = handler(payload)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as exc:
+            raise _SocketHandlerError(message_type) from exc
         if isinstance(result, str):
             return {"sessionId": payload["sessionId"], "state": result}
         result = _require_object(result, "handler result")
@@ -680,9 +754,12 @@ class MachiningMonitorSocketServer:
         handler = self._handlers[message_type]
         if handler is None:
             return {"sessionId": str(UUID(int=0)), "state": default_state}
-        result = handler(payload)
-        if inspect.isawaitable(result):
-            result = await result
+        try:
+            result = handler(payload)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as exc:
+            raise _SocketHandlerError(message_type) from exc
         if isinstance(result, str):
             return {"sessionId": str(UUID(int=0)), "state": result}
         result = _require_object(result, "handler result")
@@ -739,7 +816,7 @@ class MachiningMonitorSocketServer:
         session_id = payload["sessionId"]
         session = self._sessions.get(session_id)
         if session is None:
-            raise ValueError("unknown session")
+            raise _SocketRequestError("session_unknown", "unknown session")
         received = ReceivedAnalysisData.from_payload(payload)
         payload = received.to_payload()
         serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -761,12 +838,18 @@ class MachiningMonitorSocketServer:
         session_id = payload["sessionId"]
         session = self._sessions.get(session_id)
         if session is None:
-            raise ValueError("unknown session")
+            raise _SocketRequestError("session_unknown", "unknown session")
         revision_id = payload["revisionId"]
-        serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        serialized = json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+            allow_nan=False,
+        )
         previous = session.initial_contexts.get(revision_id)
         if previous is not None and previous != serialized:
-            raise ValueError("conflicting initial context revision")
+            raise _SocketRequestError("revision_conflict", "conflicting initial context revision")
         if previous is None:
             response = await self._call_handler("analysis.initialContext", payload, "initialContextAccepted")
             session.initial_contexts[revision_id] = serialized
@@ -778,17 +861,19 @@ class MachiningMonitorSocketServer:
     async def _heartbeat_session(self, payload: Payload) -> Payload:
         session = self._sessions.get(payload["sessionId"])
         if session is None:
-            raise ValueError("unknown session")
+            raise _SocketRequestError("session_unknown", "unknown session")
         session.lease_deadline = time.monotonic() + session.start["leaseSeconds"]
         return await self._call_handler("analysis.heartbeat", payload, "alive")
 
     async def _stop_session(self, payload: Payload) -> Payload:
         session_id = payload["sessionId"]
         session = self._sessions.pop(session_id, None)
+        if session is None:
+            raise _SocketRequestError("session_unknown", "unknown session")
         try:
             return await self._call_handler("analysis.stop", payload, "stopped")
         finally:
-            if session is not None and session.audio is not None:
+            if session.audio is not None:
                 await session.audio.stop()
             self._ended_sessions.add(session_id)
             if len(self._ended_sessions) > 10000:

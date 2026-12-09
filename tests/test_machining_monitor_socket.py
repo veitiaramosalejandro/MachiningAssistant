@@ -47,7 +47,7 @@ def test_read_message_redacts_credentials_from_protocol_diagnostics(capsys):
     asyncio.run(scenario())
     output = capsys.readouterr().out
     assert "secret" not in output
-    assert "[redacted]" in output
+    assert output == ""
 
 
 def test_dispatch_validates_start_and_returns_accepted_state():
@@ -150,4 +150,173 @@ def test_dispatch_rejects_embedded_rtsp_credentials():
             )
 
     asyncio.run(scenario())
+
+
+class _MemoryWriter:
+    def __init__(self):
+        self.data = bytearray()
+        self.drain_calls = 0
+        self.closed = False
+
+    def write(self, data):
+        self.data.extend(data)
+
+    async def drain(self):
+        self.drain_calls += 1
+
+    def close(self):
+        self.closed = True
+
+    async def wait_closed(self):
+        return None
+
+    def get_extra_info(self, _name):
+        return None
+
+
+def _start_payload(session_id):
+    return {
+        "sessionId": session_id,
+        "url": "rtsp://127.0.0.1:8555/audio",
+        "username": "audio",
+        "password": "secret",
+        "origin": "Driver",
+        "leaseSeconds": 20,
+        "aiMode": 1,
+    }
+
+
+def _initial_context_payload(session_id, revision_id, *, context=None):
+    return {
+        "sessionId": session_id,
+        "revisionId": revision_id,
+        "context": context or {"programName": "OPERATOR.NC"},
+        "receivedAtUtc": "2026-12-03T10:00:00.0000000Z",
+        "aiMode": 1,
+    }
+
+
+def test_initial_context_wire_flow_is_correlated_idempotent_and_keeps_socket_open():
+    async def scenario():
+        session_id = str(uuid4())
+        revision_id = str(uuid4())
+        initial_calls = []
+        server = MachiningMonitorSocketServer(
+            certificate_file="unused-for-dispatch-test.pem",
+            ffmpeg="__missing_ffmpeg__",
+            on_start=lambda _payload: "accepted",
+            on_initial_context=lambda payload: initial_calls.append(payload) or "initialContextAccepted",
+            on_data=lambda _payload: "dataAccepted",
+            on_heartbeat=lambda _payload: "alive",
+            on_stop=lambda _payload: "stopped",
+        )
+        reader = asyncio.StreamReader()
+        writer = _MemoryWriter()
+        request_ids = [str(uuid4()) for _ in range(6)]
+        frames = [
+            encode_message("analysis.start", request_ids[0], _start_payload(session_id)),
+            encode_message("analysis.initialContext", request_ids[1], _initial_context_payload(session_id, revision_id)),
+            encode_message("analysis.initialContext", request_ids[2], _initial_context_payload(session_id, revision_id)),
+            encode_message(
+                "analysis.data",
+                request_ids[3],
+                {
+                    "sessionId": session_id,
+                    "sequence": 1,
+                    "kind": "context",
+                    "data": {"schemaVersion": 6},
+                    "positionSeconds": 0,
+                    "aiMode": 1,
+                },
+            ),
+            encode_message("analysis.heartbeat", request_ids[4], {"sessionId": session_id}),
+            encode_message("analysis.stop", request_ids[5], {"sessionId": session_id}),
+        ]
+        task = asyncio.create_task(server._handle_client(reader, writer))
+        combined = b"".join(frames)
+        reader.feed_data(combined[:11])
+        await asyncio.sleep(0)
+        reader.feed_data(combined[11:])
+        reader.feed_eof()
+        await task
+
+        response_reader = asyncio.StreamReader()
+        response_reader.feed_data(bytes(writer.data))
+        response_reader.feed_eof()
+        responses = [await read_message(response_reader) for _ in frames]
+        assert [item["type"] for item in responses] == ["analysis.accepted"] * 6
+        assert [item["requestId"] for item in responses] == request_ids
+        assert responses[1]["payload"]["state"] == "initialContextAccepted"
+        assert responses[2]["payload"]["state"] == "initialContextAccepted"
+        assert len(initial_calls) == 1
+        assert writer.drain_calls == 6
+        assert writer.closed
+
+        await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_initial_context_revision_conflict_and_new_revision_are_deterministic():
+    async def scenario():
+        session_id = str(uuid4())
+        revision_one = str(uuid4())
+        revision_two = str(uuid4())
+        calls = []
+        server = MachiningMonitorSocketServer(
+            certificate_file="unused-for-dispatch-test.pem",
+            on_start=lambda _payload: "accepted",
+            on_initial_context=lambda payload: calls.append(payload) or "initialContextAccepted",
+        )
+        await server._dispatch("analysis.start", _start_payload(session_id))
+        first = _initial_context_payload(session_id, revision_one)
+        assert (await server._dispatch("analysis.initialContext", first))["state"] == "initialContextAccepted"
+        assert (await server._dispatch("analysis.initialContext", dict(first)))["state"] == "initialContextAccepted"
+        with pytest.raises(ValueError, match="conflicting initial context revision"):
+            await server._dispatch(
+                "analysis.initialContext",
+                _initial_context_payload(session_id, revision_one, context={"programName": "OTHER.NC"}),
+            )
+        assert (await server._dispatch("analysis.initialContext", _initial_context_payload(session_id, revision_two)))["state"] == "initialContextAccepted"
+        assert len(calls) == 2
+        await server._dispatch("analysis.stop", {"sessionId": session_id})
+
+    asyncio.run(scenario())
+
+
+def test_handler_error_is_logged_without_secrets():
+    async def scenario(logs):
+        session_id = str(uuid4())
+        revision_id = str(uuid4())
+        server = MachiningMonitorSocketServer(
+            certificate_file="unused-for-dispatch-test.pem",
+            ffmpeg="__missing_ffmpeg__",
+            on_start=lambda _payload: "accepted",
+            on_initial_context=lambda _payload: (_ for _ in ()).throw(RuntimeError("password=secret")),
+            logger=logs.append,
+        )
+        reader = asyncio.StreamReader()
+        writer = _MemoryWriter()
+        task = asyncio.create_task(server._handle_client(reader, writer))
+        reader.feed_data(
+            encode_message("analysis.start", str(uuid4()), _start_payload(session_id))
+            + encode_message(
+                "analysis.initialContext",
+                str(uuid4()),
+                _initial_context_payload(session_id, revision_id),
+            )
+        )
+        reader.feed_eof()
+        await task
+        assert writer.data
+        response_reader = asyncio.StreamReader()
+        response_reader.feed_data(bytes(writer.data))
+        response_reader.feed_eof()
+        response = await read_message(response_reader)
+        assert response["payload"]["state"] == "accepted"
+        assert not any("secret" in item or "password" in item for item in logs)
+        assert any("handler_analysis.initialContext" in item for item in logs)
+        await server.stop()
+
+    asyncio.run(scenario([]))
 

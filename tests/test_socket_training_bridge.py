@@ -71,3 +71,31 @@ def test_current_direct_camel_case_context_is_prepared_for_rtsp_training(tmp_pat
 
     context = json.loads((tmp_path / session_id / "contexts.jsonl").read_text(encoding="utf-8"))
     assert build_stream_feature_vector(context).tolist() == pytest.approx([1200, 100, 1200, 300, 95, 285, 12.5])
+
+
+def test_initial_context_persistence_is_idempotent_and_rejects_conflicts(tmp_path):
+    bridge = SocketTrainingBridge(tmp_path, lambda _message: None)
+    session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
+    revision_id = "7d6a9c5e-6888-4d0e-9f48-4efb6f6ec9e6"
+    bridge.on_start({
+        "sessionId": session_id,
+        "url": "rtsp://127.0.0.1:8555/audio",
+        "origin": "Driver",
+    })
+    payload = {
+        "sessionId": session_id,
+        "revisionId": revision_id,
+        "context": {"programName": "OPERATOR.NC"},
+        "receivedAtUtc": "2026-12-03T10:00:00+00:00",
+        "aiMode": 1,
+    }
+
+    assert bridge.on_initial_context(payload) == "initialContextAccepted"
+    assert bridge.on_initial_context(dict(payload)) == "initialContextAccepted"
+    persisted = (tmp_path / session_id / "initial_contexts.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(persisted) == 1
+
+    conflict = dict(payload)
+    conflict["context"] = {"programName": "OTHER.NC"}
+    with pytest.raises(ValueError, match="conflicting initial context revision"):
+        bridge.on_initial_context(conflict)
