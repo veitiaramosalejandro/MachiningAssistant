@@ -1,0 +1,118 @@
+import json
+
+from Integration.socket_training_bridge import WINDOW_BYTES, SocketTrainingBridge
+from Integration.socket_training_coordinator import SocketSessionExporter, TrainingCoordinator
+
+
+SESSION_ID = "68cdc893-6213-49bd-b15a-8dfb5961437e"
+
+
+def _start(ai_mode):
+    return {
+        "sessionId": SESSION_ID,
+        "url": "rtsp://127.0.0.1:8555/audio",
+        "origin": "Driver",
+        "aiMode": ai_mode,
+    }
+
+
+def _context():
+    return {
+        "machineState": "machining",
+        "Operation": "milling",
+        "Strategy": "roughing",
+        "PartMaterial": "steel",
+        "Tool": {"Type": "end mill", "DiameterMm": 12.5, "Flutes": 4},
+        "Parameters": {
+            "SpindleSpeed": {"AdjustmentPercent": 100},
+            "FeedRate": {"AdjustmentPercent": 98},
+        },
+        "qualityClassification": "GOOD",
+    }
+
+
+def test_ai_mode_two_publishes_result_callback(tmp_path):
+    results = []
+
+    class Predictor:
+        sample_rate = 44100
+        valid_frames = 44100 * 5
+        model_family = "CNN1D-VAE"
+        class_names = ["good"]
+        context_schema = None
+
+        def predict_pcm(self, pcm, *, sample_rate, context=None):
+            return {
+                "predicted_class_index": 0,
+                "predicted_label": "good",
+                "confidence": 0.9,
+                "class_probabilities": {"good": 0.9},
+                "start_s": 0.0,
+                "end_s": 5.0,
+            }
+
+    bridge = SocketTrainingBridge(tmp_path, lambda _message: None, predictor=Predictor(), result_callback=results.append)
+    bridge.on_start(_start(2))
+    bridge.on_audio({"sessionId": SESSION_ID, "pcm16le": b"\x00" * WINDOW_BYTES})
+
+    assert results[0]["sessionId"] == SESSION_ID
+    assert results[0]["predictedLabel"] == "good"
+    assert bridge.status(SESSION_ID)["learning_session"] is False
+
+
+def test_exporter_creates_recorded_quality_layout_without_inventing_labels(tmp_path):
+    bridge = SocketTrainingBridge(tmp_path / "sessions", lambda _message: None)
+    bridge.on_start(_start(1))
+    bridge.on_data({
+        "sessionId": SESSION_ID,
+        "sequence": 1,
+        "kind": "context",
+        "data": _context(),
+        "positionSeconds": 0,
+        "aiMode": 1,
+    })
+    bridge.on_audio({"sessionId": SESSION_ID, "pcm16le": b"\x00" * WINDOW_BYTES})
+
+    manifest = SocketSessionExporter().export(
+        tmp_path / "sessions" / SESSION_ID,
+        tmp_path / "raw",
+    )
+    recording = tmp_path / "raw" / SESSION_ID
+    events = json.loads((recording / "events.json").read_text(encoding="utf-8"))
+    contexts = json.loads((recording / "contexts.json").read_text(encoding="utf-8"))
+    assert manifest["audio_windows"] == 1
+    assert events["annotations"][0]["quality"] == 4
+    assert events["annotations"][0]["machine_state"] == "machining"
+    assert contexts["contexts"][0]["context"]["Tool"]["DiameterMm"] == 12.5
+    assert "qualityClassification" not in contexts["contexts"][0]["context"]
+
+
+def test_stop_enqueues_export_even_when_automatic_training_is_disabled(tmp_path):
+    states = []
+    bridge = SocketTrainingBridge(tmp_path / "sessions", lambda _message: None)
+    coordinator = TrainingCoordinator(
+        data_root=tmp_path / "dataset",
+        split="train",
+        min_labeled_windows=1,
+        auto_train=False,
+        status_callback=lambda _session, update: states.append(update["training_state"]),
+    )
+    bridge.training_coordinator = coordinator
+    try:
+        bridge.on_start(_start(1))
+        bridge.on_data({
+            "sessionId": SESSION_ID,
+            "sequence": 1,
+            "kind": "context",
+            "data": _context(),
+            "positionSeconds": 0,
+            "aiMode": 1,
+        })
+        bridge.on_audio({"sessionId": SESSION_ID, "pcm16le": b"\x00" * WINDOW_BYTES})
+        response = bridge.on_stop({"sessionId": SESSION_ID})
+    finally:
+        coordinator.close(wait=True)
+
+    assert response["trainingState"] == "queued"
+    assert states[-1] == "captured"
+    assert (tmp_path / "dataset" / "raw" / SESSION_ID / "audio_000000.wav").is_file()

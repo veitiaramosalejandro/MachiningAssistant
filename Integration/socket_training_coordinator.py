@@ -1,0 +1,444 @@
+"""Export labelled socket sessions and run CNN1D-VAE training off the socket loop.
+
+The socket is deliberately only a capture/inference transport.  This module
+turns a stopped ``aiMode=1`` session into the repository's recorded-quality
+dataset format and runs the existing training entry point in a worker thread.
+It never invents a machine state, quality label, context value, or dataset
+split.
+"""
+from __future__ import annotations
+
+import csv
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+from typing import Any, Callable
+import wave
+
+from Dataset.Preprocessing.build_segments import build_dataset_segments
+from Dataset.Preprocessing.fourclass_data import load_recorded_quality
+from Integration.socket_training_bridge import _quality_from_context
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SAMPLE_RATE_HZ = 44100
+CHANNELS = 2
+SAMPLE_WIDTH = 2
+WINDOW_FRAMES = SAMPLE_RATE_HZ * 5
+FRAME_BYTES = CHANNELS * SAMPLE_WIDTH
+SPLIT_FIELDS = ("recording_id", "source_recording_id", "split")
+VALID_SPLITS = {"train", "val", "test", "exclude"}
+
+
+def _finite_position(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _value(mapping: object, *names: str) -> Any:
+    if not isinstance(mapping, dict):
+        return None
+    for name in names:
+        if name in mapping and mapping[name] is not None:
+            return mapping[name]
+    return None
+
+
+def _canonical_context(raw: object) -> dict[str, Any]:
+    """Adapt known socket key casing without deriving missing measurements."""
+    if not isinstance(raw, dict):
+        return {}
+    if isinstance(raw.get("Parameters"), dict) or isinstance(raw.get("Tool"), dict):
+        result = dict(raw)
+        result.pop("qualityClassification", None)
+        result.pop("QualityClassification", None)
+        return result
+
+    tool = _value(raw, "tool", "Tool") or {}
+    parameters = _value(raw, "parameters", "Parameters") or {}
+    spindle = _value(parameters, "spindleSpeed", "SpindleSpeed") or {}
+    feed = _value(parameters, "feedRate", "FeedRate") or {}
+    result: dict[str, Any] = {}
+    for target, names in {
+        "PartMaterial": ("partMaterialDesignation", "partMaterial", "PartMaterial"),
+        "Operation": ("operation", "Operation"),
+        "Strategy": ("strategy", "Strategy"),
+    }.items():
+        value = _value(raw, *names)
+        if value is not None:
+            result[target] = value
+    normalized_tool: dict[str, Any] = {}
+    for target, names in {
+        "Type": ("toolTypeDesignation", "toolType", "Type"),
+        "DiameterMm": ("toolDiameterMm", "diameterMm", "DiameterMm"),
+        "Flutes": ("toolTeethCount", "flutes", "Flutes"),
+    }.items():
+        value = _value(tool, *names) if isinstance(tool, dict) else None
+        if value is None:
+            value = _value(raw, *names)
+        if value is not None:
+            normalized_tool[target] = value
+    if normalized_tool:
+        result["Tool"] = normalized_tool
+    normalized_parameters: dict[str, dict[str, Any]] = {}
+    for target, source in (("SpindleSpeed", spindle), ("FeedRate", feed)):
+        values: dict[str, Any] = {}
+        names = (
+            ("ProgrammedRpm", ("programmedRpm", "ProgrammedRpm")),
+            ("AdjustmentPercent", ("adjustmentPercent", "AdjustmentPercent")),
+        ) if target == "SpindleSpeed" else (
+            ("ProgrammedMmPerMin", ("programmedMmPerMin", "ProgrammedMmPerMin")),
+            ("AdjustmentPercent", ("adjustmentPercent", "AdjustmentPercent")),
+        )
+        for field, aliases in names:
+            value = _value(source, *aliases)
+            if value is None:
+                value = _value(raw, field[0].lower() + field[1:], field)
+            if value is not None:
+                values[field] = value
+        # Adjusted values are used by the socket RTSP contract but are not
+        # required by the offline context encoder. Preserve them only when
+        # the producer actually supplied them.
+        adjusted_name = "AdjustedRpm" if target == "SpindleSpeed" else "AdjustedMmPerMin"
+        value = _value(source, adjusted_name, adjusted_name[0].lower() + adjusted_name[1:])
+        if value is not None:
+            values[adjusted_name] = value
+        if values:
+            normalized_parameters[target] = values
+    if normalized_parameters:
+        result["Parameters"] = normalized_parameters
+    return result
+
+
+def _machine_state(raw: object) -> str | None:
+    if not isinstance(raw, dict):
+        return None
+    value = _value(raw, "machineState", "MachineState", "machine_state")
+    return value.strip().lower() if isinstance(value, str) and value.strip() else None
+
+
+def _jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{path}:{line_number}: invalid JSON") from exc
+        if not isinstance(value, dict):
+            raise ValueError(f"{path}:{line_number}: expected JSON object")
+        rows.append(value)
+    return rows
+
+
+def _atomic_json(path: Path, value: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent,
+                                        prefix=path.name + ".", suffix=".tmp", delete=False) as handle:
+            temporary = handle.name
+            json.dump(value, handle, ensure_ascii=False, indent=2, allow_nan=False)
+            handle.write("\n")
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary:
+            Path(temporary).unlink(missing_ok=True)
+
+
+def _atomic_lines(path: Path, lines: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="", dir=path.parent,
+                                        prefix=path.name + ".", suffix=".tmp", delete=False) as handle:
+            temporary = handle.name
+            handle.writelines(lines)
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary:
+            Path(temporary).unlink(missing_ok=True)
+
+
+class SocketSessionExporter:
+    """Convert one stopped bridge directory into one recorded data folder."""
+
+    def export(self, session_dir: Path, raw_root: Path) -> dict[str, Any]:
+        session_dir = Path(session_dir).resolve()
+        raw_root = Path(raw_root).resolve()
+        metadata_path = session_dir / "session.metadata.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        session_id = str(metadata.get("session_id") or session_dir.name)
+        if not re.fullmatch(r"[0-9a-fA-F-]{8,}", session_id):
+            raise ValueError("session_id is not a safe recording identifier")
+        destination = raw_root / session_id
+        destination.mkdir(parents=True, exist_ok=True)
+
+        windows = sorted((session_dir / "audio_windows").glob("window_*.wav"))
+        if not windows:
+            raise ValueError("session has no complete five-second audio windows")
+        audio_path = destination / "audio_000000.wav"
+        temporary = destination / "audio_000000.wav.tmp"
+        frame_count = 0
+        with wave.open(str(temporary), "wb") as output:
+            output.setnchannels(CHANNELS)
+            output.setsampwidth(SAMPLE_WIDTH)
+            output.setframerate(SAMPLE_RATE_HZ)
+            for path in windows:
+                with wave.open(str(path), "rb") as source:
+                    header = (source.getframerate(), source.getnchannels(), source.getsampwidth(), source.getcomptype())
+                    if header != (SAMPLE_RATE_HZ, CHANNELS, SAMPLE_WIDTH, "NONE") or source.getnframes() != WINDOW_FRAMES:
+                        raise ValueError(f"{path}: expected one complete 44100 Hz stereo PCM16 five-second window")
+                    payload = source.readframes(WINDOW_FRAMES)
+                    if len(payload) != WINDOW_FRAMES * FRAME_BYTES:
+                        raise ValueError(f"{path}: incomplete PCM payload")
+                    output.writeframes(payload)
+                    frame_count += WINDOW_FRAMES
+        os.replace(temporary, audio_path)
+
+        contexts: dict[float, dict[str, Any]] = {}
+        annotations: dict[float, dict[str, Any]] = {}
+        invalid_quality = 0
+        for payload in _jsonl(session_dir / "socket_data.jsonl"):
+            position = _finite_position(payload.get("positionSeconds"))
+            data = payload.get("data")
+            raw = None
+            if isinstance(data, dict):
+                raw = data.get("Context", data.get("context"))
+                if raw is None and payload.get("kind") == "context":
+                    raw = data
+            if not isinstance(raw, dict) or position is None:
+                continue
+            context = _canonical_context(raw)
+            if context:
+                contexts[position] = context
+            try:
+                quality = _quality_from_context(raw)
+            except ValueError:
+                invalid_quality += 1
+                continue
+            if quality is not None:
+                label, score, _ = quality
+                annotations[position] = {
+                    "timestamp_seconds": position,
+                    "machine_state": _machine_state(raw),
+                    "quality": score,
+                    "quality_classification": label,
+                }
+
+        context_document = {
+            "schema_version": 1,
+            "time_reference": "wav_seconds",
+            "contexts": [
+                {"timestamp_seconds": timestamp, "context": contexts[timestamp]}
+                for timestamp in sorted(contexts)
+            ],
+        }
+        _atomic_json(destination / "contexts.json", context_document)
+        event_document = {
+            "schema_version": 1,
+            "time_reference": "wav_seconds",
+            "annotations": [annotations[timestamp] for timestamp in sorted(annotations)],
+        }
+        _atomic_json(destination / "events.json", event_document)
+        _atomic_json(destination / "metadata.json", {
+            "SessionId": session_id,
+            "MachineId": metadata.get("machine_id"),
+            "SourceRecording": {"Folder": session_id, "StartSeconds": 0.0},
+            "sample_rate_hz": SAMPLE_RATE_HZ,
+            "channels": CHANNELS,
+            "duration_seconds": frame_count / SAMPLE_RATE_HZ,
+        })
+        manifest = {
+            "session_id": session_id,
+            "source_session_dir": str(session_dir),
+            "recording_dir": str(destination),
+            "audio_windows": len(windows),
+            "audio_frames": frame_count,
+            "duration_seconds": frame_count / SAMPLE_RATE_HZ,
+            "context_snapshots": len(contexts),
+            "quality_annotations": len(annotations),
+            "invalid_quality_annotations": invalid_quality,
+            "exported_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        _atomic_json(destination / "export.manifest.json", manifest)
+        return manifest
+
+
+class TrainingCoordinator:
+    """Single-worker, non-blocking coordinator for training after ``stop``."""
+
+    def __init__(
+        self,
+        *,
+        data_root: Path,
+        project_root: Path = PROJECT_ROOT,
+        split: str = "train",
+        epochs: int = 1,
+        device: str = "cpu",
+        threads: int = 1,
+        with_context: bool = False,
+        min_labeled_windows: int = 120,
+        auto_train: bool = True,
+        auto_promote: bool = True,
+        status_callback: Callable[[str, dict[str, Any]], None] | None = None,
+        checkpoint_callback: Callable[[Path], None] | None = None,
+        logger: Callable[[str], None] | None = None,
+    ) -> None:
+        if split not in VALID_SPLITS - {"exclude"}:
+            raise ValueError("training split must be train, val, or test")
+        if epochs < 1 or threads < 1 or min_labeled_windows < 1:
+            raise ValueError("epochs, threads, and min_labeled_windows must be positive")
+        self.data_root = Path(data_root).expanduser().resolve()
+        self.project_root = Path(project_root).expanduser().resolve()
+        self.split = split
+        self.epochs = epochs
+        self.device = device
+        self.threads = threads
+        self.with_context = with_context
+        self.min_labeled_windows = min_labeled_windows
+        self.auto_train = auto_train
+        self.auto_promote = auto_promote
+        self.status_callback = status_callback
+        self.checkpoint_callback = checkpoint_callback
+        self.logger = logger or (lambda _message: None)
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="socket-training")
+        self._lock = threading.RLock()
+        self._jobs: dict[str, str] = {}
+
+    def close(self, wait: bool = False) -> None:
+        self._executor.shutdown(wait=wait, cancel_futures=not wait)
+
+    def enqueue(self, session_id: str, session_dir: Path, ai_mode: int) -> dict[str, Any]:
+        if ai_mode != 1:
+            return {"state": "not_learning_mode", "trainingState": "not_applicable"}
+        with self._lock:
+            previous = self._jobs.get(session_id)
+            if previous is not None:
+                return {"state": "trainingQueued", "trainingState": previous}
+            self._jobs[session_id] = "queued"
+        self._status(session_id, "queued", "Session queued for recorded-quality export")
+        self._executor.submit(self._run, session_id, Path(session_dir).resolve())
+        return {"state": "trainingQueued", "trainingState": "queued"}
+
+    def _status(self, session_id: str, state: str, message: str, **extra: Any) -> None:
+        with self._lock:
+            self._jobs[session_id] = state
+        if self.status_callback is not None:
+            self.status_callback(session_id, {"training_state": state, "training_message": message, **extra})
+
+    def _ensure_split(self, session_id: str) -> Path:
+        path = self.data_root / "source_splits.csv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows: list[dict[str, str]] = []
+        if path.is_file():
+            with path.open(encoding="utf-8-sig", newline="") as handle:
+                reader = csv.DictReader(handle)
+                if set(SPLIT_FIELDS) - set(reader.fieldnames or ()):
+                    raise ValueError("source_splits.csv has an invalid header")
+                rows = [{field: (entry.get(field) or "").strip() for field in SPLIT_FIELDS} for entry in reader]
+        existing = {row["recording_id"]: row for row in rows if row.get("recording_id")}
+        row = existing.get(session_id)
+        if row is not None and row["split"] != self.split:
+            raise ValueError(f"{session_id}: existing source split is {row['split']!r}, not {self.split!r}")
+        if row is None:
+            rows.append({"recording_id": session_id, "source_recording_id": session_id, "split": self.split})
+        lines: list[str] = []
+        output = tempfile.SpooledTemporaryFile(mode="w+", encoding="utf-8", newline="")
+        try:
+            writer = csv.DictWriter(output, fieldnames=SPLIT_FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+            output.seek(0)
+            lines = output.readlines()
+        finally:
+            output.close()
+        _atomic_lines(path, lines)
+        return path
+
+    @staticmethod
+    def _split_coverage(path: Path) -> dict[str, int]:
+        coverage = {"train": 0, "val": 0, "test": 0}
+        if not path.is_file():
+            return coverage
+        with path.open(encoding="utf-8-sig", newline="") as handle:
+            for row in csv.DictReader(handle):
+                if row.get("split") in coverage:
+                    coverage[row["split"]] += 1
+        return coverage
+
+    def _run(self, session_id: str, session_dir: Path) -> None:
+        job_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{session_id[:8]}"
+        job_root = self.data_root / "jobs" / job_id
+        try:
+            self._status(session_id, "exporting", "Exporting socket audio and annotations")
+            manifest = SocketSessionExporter().export(session_dir, self.data_root / "raw")
+            split_csv = self._ensure_split(session_id)
+            if not self.auto_train:
+                self._status(session_id, "captured", "Session exported; automatic training is disabled",
+                             manifest=manifest, split_csv=str(split_csv))
+                return
+            coverage = self._split_coverage(split_csv)
+            if any(value == 0 for value in coverage.values()):
+                self._status(session_id, "waiting_for_dataset",
+                             "Add at least one source recording to train, val, and test in source_splits.csv",
+                             manifest=manifest, split_coverage=coverage, split_csv=str(split_csv))
+                return
+            self._status(session_id, "preparing", "Building immutable five-second dataset", manifest=manifest)
+            prepared = job_root / "segments_5s"
+            build_dataset_segments(self.data_root / "raw", split_csv, prepared)
+            names, rows = load_recorded_quality(data_dir=prepared, csv_path=prepared / "segments.csv")
+            if len([row for row in rows if row["split"] == "train"]) < self.min_labeled_windows:
+                self._status(session_id, "waiting_for_dataset",
+                             f"Need at least {self.min_labeled_windows} eligible labelled train windows",
+                             prepared_dir=str(prepared), class_names=names, eligible_windows=len(rows))
+                return
+            self._status(session_id, "training", "Running CNN1D-VAE training", prepared_dir=str(prepared))
+            output_root = job_root / "training_runs"
+            command = [sys.executable, str(self.project_root / "main.py"),
+                       "--mode", "train", "--task", "classification", "--model", "cnn",
+                       "--device", self.device, "--epochs", str(self.epochs),
+                       "--threads", str(self.threads), "--quality-target", "recorded",
+                       "--data-dir", str(prepared), "--csv", str(prepared / "segments.csv"),
+                       "--output-dir", str(output_root)]
+            if self.with_context:
+                command.extend(["--with-context", "--context-data-dir", str(self.data_root / "raw")])
+            log_path = job_root / "training.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("w", encoding="utf-8") as log:
+                process = subprocess.run(command, cwd=self.project_root, stdout=log, stderr=subprocess.STDOUT,
+                                         check=False, timeout=24 * 60 * 60)
+            if process.returncode != 0:
+                raise RuntimeError(f"training process exited with code {process.returncode}")
+            metrics = sorted(output_root.glob("**/classification/cnn/metrics.json"), key=lambda path: path.stat().st_mtime)
+            checkpoint = metrics[-1].with_name("best.pt") if metrics else None
+            if checkpoint is None or not checkpoint.is_file():
+                raise RuntimeError("training completed without metrics.json and best.pt")
+            self._status(session_id, "completed", "Training completed", prepared_dir=str(prepared),
+                         metrics_file=str(metrics[-1]), checkpoint_file=str(checkpoint), training_log=str(log_path))
+            if self.auto_promote and self.checkpoint_callback is not None:
+                self.checkpoint_callback(checkpoint)
+                self._status(session_id, "promoted", "Training completed and checkpoint promoted",
+                             prepared_dir=str(prepared), metrics_file=str(metrics[-1]),
+                             checkpoint_file=str(checkpoint), training_log=str(log_path))
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            self.logger(f"Training coordinator session {session_id} failed: {type(exc).__name__}: {exc}")
+            self._status(session_id, "failed", str(exc), job_dir=str(job_root))
+
+
+__all__ = ["SocketSessionExporter", "TrainingCoordinator"]

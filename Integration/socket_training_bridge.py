@@ -17,7 +17,7 @@ import threading
 import tempfile
 import time
 import wave
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -272,6 +272,9 @@ class SocketTrainingBridge:
         checkpoint: Path | None = None,
         device: str = "auto",
         predictor: Any | None = None,
+        result_callback: Callable[[dict[str, Any]], None] | None = None,
+        training_coordinator: Any | None = None,
+        minimum_labeled_windows: int = MINIMUM_LABELED_WINDOWS,
     ) -> None:
         if predictor is not None and (model is not None or checkpoint is not None):
             raise ValueError("Use predictor or model/checkpoint, not both")
@@ -282,6 +285,12 @@ class SocketTrainingBridge:
         self.transport = transport
         self.model_id = model
         self.checkpoint = checkpoint.expanduser().resolve() if checkpoint is not None else None
+        self.device = device
+        self.result_callback = result_callback
+        self.training_coordinator = training_coordinator
+        if minimum_labeled_windows < 1:
+            raise ValueError("minimum_labeled_windows must be positive")
+        self.minimum_labeled_windows = minimum_labeled_windows
         if self.checkpoint is not None and not self.checkpoint.is_file():
             raise FileNotFoundError(f"Checkpoint file not found: {self.checkpoint}")
         if predictor is not None:
@@ -321,6 +330,17 @@ class SocketTrainingBridge:
             tuple(item["context"] for item in entries),
         )
         return timeline.for_prediction_window(start, end)
+
+    def _stream_context_for_window(self, session_id: str, start: float, end: float) -> dict[str, Any] | None:
+        job = self._sessions.get(session_id)
+        entries = [] if job is None else list(job.get("_stream_contexts", []))
+        preceding = [item for item in entries if item["position_seconds"] <= start]
+        if preceding:
+            return max(preceding, key=lambda item: item["position_seconds"])["context"]
+        inside = [item for item in entries if start <= item["position_seconds"] < end]
+        if not inside:
+            return None
+        return min(inside, key=lambda item: item["position_seconds"])["context"]
 
     @staticmethod
     def _quality_for_window(
@@ -424,8 +444,11 @@ class SocketTrainingBridge:
                 "learning_session": int(payload.get("aiMode", 0)) == 1,
                 "model_family": "CNN1D-VAE",
                 "training_policy": "continuous_capture_then_batch",
+                "training_state": "not_started" if int(payload.get("aiMode", 0)) == 1 else "not_applicable",
+                "training_message": None,
+                "training_job_id": None,
                 "min_training_seconds": MIN_TRAINING_SECONDS,
-                "minimum_labeled_windows": MINIMUM_LABELED_WINDOWS,
+                "minimum_labeled_windows": self.minimum_labeled_windows,
                 "training_ready": False,
                 "labeled_windows": 0,
                 "checkpoint_contract": _checkpoint_contract(),
@@ -473,6 +496,7 @@ class SocketTrainingBridge:
                 "model_error": None,
                 "pending_audio": bytearray(),
                 "_model_contexts": [],
+                "_stream_contexts": [],
                 "_model_streamer": None,
             }
             if self.predictor is not None:
@@ -530,6 +554,12 @@ class SocketTrainingBridge:
             "transport": self.transport,
             "ai_mode": int(payload.get("aiMode", job.get("ai_mode", 0))),
             "learning_session": int(payload.get("aiMode", job.get("ai_mode", 0))) == 1,
+            "training_state": job.get(
+                "training_state",
+                "not_started" if int(payload.get("aiMode", job.get("ai_mode", 0))) == 1 else "not_applicable",
+            ),
+            "training_message": job.get("training_message"),
+            "training_job_id": job.get("training_job_id"),
             "session_dir": str(session_dir),
             "output": str(session_dir / "live_predictions.jsonl"),
             "metadata_output": str(session_dir / "session.metadata.json"),
@@ -554,6 +584,7 @@ class SocketTrainingBridge:
             "stop_received": False,
             "stop_received_at": None,
             "_model_contexts": [],
+            "_stream_contexts": [],
             "_model_streamer": None,
         })
         job.pop("stopped_at", None)
@@ -669,6 +700,16 @@ class SocketTrainingBridge:
                     build_stream_feature_vector(context)
                     job["latest_context"] = context
                     job["latest_context_error"] = None
+                    if (
+                        isinstance(position, (int, float))
+                        and not isinstance(position, bool)
+                        and math.isfinite(float(position))
+                        and float(position) >= 0
+                    ):
+                        job["_stream_contexts"].append({
+                            "position_seconds": float(position),
+                            "context": context,
+                        })
                     job["metadata_snapshots"] = int(job["metadata_snapshots"]) + 1
                     _json_line(Path(job["context_output"]), context)
                 except (TypeError, ValueError) as exc:
@@ -720,6 +761,20 @@ class SocketTrainingBridge:
                         _json_line(Path(job["output"]), prediction)
                         job["predictions"] = int(job.get("predictions", 0)) + 1
                         job["last_prediction"] = prediction
+                        if int(job.get("ai_mode", 0)) == 2 and self.result_callback is not None:
+                            self.result_callback({
+                                "sessionId": session_id,
+                                "state": "result",
+                                "startSeconds": prediction.get("start_s"),
+                                "endSeconds": prediction.get("end_s"),
+                                "predictedClassIndex": prediction.get("predicted_class_index"),
+                                "predictedLabel": prediction.get("predicted_label"),
+                                "confidence": prediction.get("confidence"),
+                                "classProbabilities": prediction.get("class_probabilities", {}),
+                                "modelId": prediction.get("model_id"),
+                                "modelFamily": prediction.get("model_family"),
+                                "contextAlignment": prediction.get("context_alignment"),
+                            })
                 except Exception as exc:
                     job["model_error"] = type(exc).__name__
                     self.logger(f"Socket model inference failed for session {session_id}: {type(exc).__name__}")
@@ -736,13 +791,16 @@ class SocketTrainingBridge:
                     writer.setsampwidth(SAMPLE_BYTES)
                     writer.setframerate(SAMPLE_RATE_HZ)
                     writer.writeframes(payload)
-                context = job.get("latest_context")
+                context = self._stream_context_for_window(session_id, start_seconds, end_seconds)
+                model_context = self._model_context_for_window(
+                    session_id, start_seconds, end_seconds
+                )
                 quality_annotation, quality_status = self._quality_for_window(
                     job, start_seconds, end_seconds
                 )
                 training_eligible = (
                     quality_status == "eligible"
-                    and context is not None
+                    and bool(model_context or context)
                     and job.get("ai_mode") == 1
                 )
                 row = {
@@ -750,6 +808,7 @@ class SocketTrainingBridge:
                     "window_end_seconds": end_seconds,
                     "audio_wav_file": str(Path("audio_windows") / wav_path.name),
                     "context": context,
+                    "model_context": model_context,
                     "source_context": job.get("latest_raw_context"),
                     "context_error": job.get("latest_context_error") if context is None else None,
                     "events": list(job.get("latest_events", [])),
@@ -787,8 +846,11 @@ class SocketTrainingBridge:
             job["metadata_status"] = "running"
             self._write_status(job)
 
-    def on_stop(self, payload: dict[str, Any]) -> str:
+    def on_stop(self, payload: dict[str, Any]) -> str | dict[str, Any]:
         session_id = str(payload["sessionId"])
+        training_response: dict[str, Any] | None = None
+        session_dir: Path | None = None
+        learning = False
         with self._lock:
             job = self._sessions.get(session_id)
             if job is not None:
@@ -797,9 +859,50 @@ class SocketTrainingBridge:
                 job["stop_received"] = True
                 job["stop_received_at"] = time.time()
                 job["stopped_at"] = time.time()
+                session_dir = Path(job["session_dir"])
+                learning = int(job.get("ai_mode", 0)) == 1
                 self._write_status(job)
             self._initial_context_payloads.pop(session_id, None)
+        if learning and session_dir is not None and self.training_coordinator is not None:
+            training_response = self.training_coordinator.enqueue(session_id, session_dir, 1)
+            with self._lock:
+                job = self._sessions.get(session_id)
+                if job is not None:
+                    job["training_state"] = training_response.get("trainingState", "queued")
+                    job["training_message"] = "Session queued for post-stop training"
+                    self._write_status(job)
+        if training_response is not None:
+            return {
+                "state": "stopped",
+                **{key: value for key, value in training_response.items() if key != "state"},
+            }
         return "stopped"
+
+    def update_training_status(self, session_id: str, values: dict[str, Any]) -> None:
+        """Publish coordinator state in the session metadata atomically."""
+        with self._lock:
+            job = self._sessions.get(session_id)
+            if job is None:
+                return
+            job.update(values)
+            self._write_status(job)
+
+    def promote_checkpoint(self, checkpoint: Path) -> None:
+        """Load a completed checkpoint for future aiMode=2 sessions."""
+        checkpoint = Path(checkpoint).expanduser().resolve()
+        if self.model_id is None or not checkpoint.is_file():
+            raise ValueError("a loaded CNN model and a valid checkpoint are required for promotion")
+        from model_registry import load_runtime
+
+        runtime = load_runtime(self.model_id, checkpoint, "classification", device=self.device)
+        predictor = runtime.engine
+        if getattr(predictor, "sample_rate", SAMPLE_RATE_HZ) != SAMPLE_RATE_HZ:
+            raise ValueError("promoted checkpoint must consume 44100 Hz audio")
+        if getattr(predictor, "valid_frames", WINDOW_FRAMES) != WINDOW_FRAMES:
+            raise ValueError("promoted checkpoint must consume complete five-second windows")
+        with self._lock:
+            self.predictor = predictor
+            self.checkpoint = checkpoint
 
     def status(self, session_id: str) -> dict[str, Any]:
         with self._lock:
@@ -843,7 +946,19 @@ class SocketTrainingBridge:
             ) as handle:
                 temporary_name = handle.name
                 handle.write(json.dumps(safe, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
-            os.replace(temporary_name, path)
+            last_error: OSError | None = None
+            for attempt in range(5):
+                try:
+                    os.replace(temporary_name, path)
+                    last_error = None
+                    break
+                except PermissionError as exc:
+                    last_error = exc
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+            if last_error is not None:
+                raise last_error
             temporary_name = None
         finally:
             if temporary_name:

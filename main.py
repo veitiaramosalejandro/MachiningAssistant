@@ -117,6 +117,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--certificate", type=Path, help="Analyzer TLS certificate (monitor-socket only)")
     parser.add_argument("--private-key", type=Path, help="Analyzer TLS private key (monitor-socket only)")
     parser.add_argument("--training-root", type=Path, help="Socket capture root (monitor-socket only)")
+    parser.add_argument("--training-data-root", type=Path, help="Socket learning dataset/job root (monitor-socket only)")
+    parser.add_argument("--training-split", choices=("train", "val", "test"), help="Split assigned to new aiMode=1 sessions")
+    parser.add_argument("--training-epochs", type=int, help="Epochs for automatic CNN1D-VAE training")
+    parser.add_argument("--training-device", choices=("auto", "cpu", "cuda"), help="Device for automatic training")
+    parser.add_argument("--training-with-context", action=argparse.BooleanOptionalAction, default=None,
+                        help="Automatic training: include the recorded CNC context")
+    parser.add_argument("--training-min-labeled-windows", type=int,
+                        help="Minimum eligible five-second windows before automatic training")
+    parser.add_argument("--auto-train-on-stop", action=argparse.BooleanOptionalAction, default=None,
+                        help="Monitor socket: export and train aiMode=1 sessions after analysis.stop")
+    parser.add_argument("--auto-promote", action=argparse.BooleanOptionalAction, default=None,
+                        help="Monitor socket: use a successfully trained checkpoint for future aiMode=2 sessions")
     parser.add_argument("--audio-transport", choices=("tcp", "udp"), help="RTSP transport used by the socket worker")
     parser.add_argument("--audio-chunk-ms", type=int, help="Socket RTSP chunk size in milliseconds")
     parser.add_argument("--threads", type=int, help="PyTorch thread count for monitor-socket")
@@ -153,11 +165,19 @@ def main(argv: list[str] | None = None) -> int:
         for option, value in (
             ("--host", args.host), ("--port", args.port), ("--certificate", args.certificate),
             ("--private-key", args.private_key), ("--training-root", args.training_root),
+            ("--training-data-root", args.training_data_root), ("--training-split", args.training_split),
+            ("--training-epochs", args.training_epochs), ("--training-device", args.training_device),
+            ("--training-min-labeled-windows", args.training_min_labeled_windows),
             ("--audio-transport", args.audio_transport), ("--audio-chunk-ms", args.audio_chunk_ms),
             ("--threads", args.threads),
         ):
             if value is not None:
-                socket_arguments.extend([option, str(project_path(value) if option in ("--certificate", "--private-key", "--training-root") else value)])
+                socket_arguments.extend([option, str(project_path(value) if option in ("--certificate", "--private-key", "--training-root", "--training-data-root") else value)])
+        for option, value in (("--training-with-context", args.training_with_context),
+                              ("--auto-train-on-stop", args.auto_train_on_stop),
+                              ("--auto-promote", args.auto_promote)):
+            if value is not None:
+                socket_arguments.append(option if value else "--no-" + option[2:])
         from Integration.machining_monitor_socket import main as socket_main
         print(f"Socket model: {args.model}; checkpoint: {checkpoint}", flush=True)
         return socket_main(socket_arguments)

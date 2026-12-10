@@ -29,7 +29,7 @@ import sys
 import time
 from typing import Any, Final, TypeAlias
 from urllib.parse import quote, urlsplit, urlunsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 
 MAXIMUM_FRAME_BYTES: Final = 1024 * 1024
@@ -40,6 +40,7 @@ MODEL_CHANNELS: Final = 2
 MODEL_SAMPLE_BYTES: Final = 2
 DEFAULT_AUDIO_CHUNK_MS: Final = 20
 DEFAULT_FFMPEG: Final = "ffmpeg"
+DEFAULT_MINIMUM_LABELED_WINDOWS: Final = 120
 PROJECT_ROOT: Final = Path(__file__).resolve().parents[1]
 DEFAULT_CERTIFICATE: Final = PROJECT_ROOT / "certs" / "machining-assistant-analyzer.crt"
 DEFAULT_PRIVATE_KEY: Final = PROJECT_ROOT / "certs" / "machining-assistant-analyzer.key"
@@ -382,8 +383,6 @@ async def read_message(reader: asyncio.StreamReader) -> dict[str, Any]:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("invalid UTF-8 JSON envelope") from exc
     typed_message = ReceivedSocketMessage.from_mapping(_require_object(message, "message"))
-    if typed_message.payload != {} and typed_message.message_type not in {"analysis.heartbeat"}:
-        print(_redact_for_log(message))
     return {
         "type": typed_message.message_type,
         "requestId": typed_message.request_id,
@@ -584,6 +583,9 @@ class MachiningMonitorSocketServer:
         self._connections: set[asyncio.Task[None]] = set()
         self._sessions: dict[str, _AnalysisSession] = {}
         self._ended_sessions: set[str] = set()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._session_writers: dict[str, asyncio.StreamWriter] = {}
+        self._writer_locks: dict[int, asyncio.Lock] = {}
 
     def _ssl_context(self) -> ssl.SSLContext:
         if not self.certificate_file.is_file():
@@ -597,6 +599,7 @@ class MachiningMonitorSocketServer:
         """Bind the TLS listener.  Raises if the port cannot be bound."""
         if self._server is not None:
             raise RuntimeError("server is already running")
+        self._loop = asyncio.get_running_loop()
         self._server = await asyncio.start_server(
             self._handle_client,
             host=self.host,
@@ -628,6 +631,40 @@ class MachiningMonitorSocketServer:
                 await session.audio.stop()
         self._sessions.clear()
         self._ended_sessions.clear()
+        self._session_writers.clear()
+        self._writer_locks.clear()
+        self._loop = None
+
+    def publish_result_from_thread(self, payload: Payload) -> None:
+        """Schedule an ``analysis.result`` frame without blocking inference."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        future = asyncio.run_coroutine_threadsafe(self._publish_result(payload), loop)
+        future.add_done_callback(self._result_publish_done)
+
+    def _result_publish_done(self, future: Any) -> None:
+        try:
+            future.result()
+        except (ConnectionError, OSError, RuntimeError) as exc:
+            self._logger(f"Analyzer result delivery failed: {type(exc).__name__}")
+
+    async def _publish_result(self, payload: Payload) -> None:
+        session_id = payload.get("sessionId")
+        if not isinstance(session_id, str):
+            return
+        writer = self._session_writers.get(session_id)
+        if writer is None:
+            return
+        response = dict(payload)
+        response.setdefault("state", "result")
+        await self._write_frame(writer, encode_message("analysis.result", uuid4(), response))
+
+    async def _write_frame(self, writer: asyncio.StreamWriter, frame: bytes) -> None:
+        lock = self._writer_locks.setdefault(id(writer), asyncio.Lock())
+        async with lock:
+            writer.write(frame)
+            await writer.drain()
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()
@@ -647,6 +684,10 @@ class MachiningMonitorSocketServer:
                     break
 
                 try:
+                    if message["type"] == "analysis.start" and isinstance(message["payload"].get("sessionId"), str):
+                        # Register before starting the RTSP task so a very fast
+                        # first window can still publish its aiMode=2 result.
+                        self._session_writers[message["payload"]["sessionId"]] = writer
                     response = await self._dispatch(message["type"], message["payload"])
                 except _SocketRequestError as exc:
                     self._log_request(message, result="rejected", reason=exc.category)
@@ -666,12 +707,13 @@ class MachiningMonitorSocketServer:
                     break
 
                 try:
-                    writer.write(encode_message(ACCEPTED_MESSAGE_TYPE, message["requestId"], response))
-                    await writer.drain()
+                    await self._write_frame(writer, encode_message(ACCEPTED_MESSAGE_TYPE, message["requestId"], response))
                 except (ConnectionError, OSError):
                     self._log_request(message, result="disconnected", reason="response_write_failed")
                     break
                 self._log_request(message, result="accepted", reason=str(response.get("state", "accepted")))
+                if message["type"] == "analysis.stop":
+                    self._session_writers.pop(message["payload"]["sessionId"], None)
         except asyncio.IncompleteReadError as exc:
             if exc.partial:
                 self._log_request(None, result="disconnected", reason="incomplete_frame")
@@ -680,6 +722,10 @@ class MachiningMonitorSocketServer:
         except (ConnectionError, OSError) as exc:
             self._log_request(None, result="disconnected", reason=self._safe_protocol_reason(exc))
         finally:
+            for session_id, mapped_writer in tuple(self._session_writers.items()):
+                if mapped_writer is writer:
+                    self._session_writers.pop(session_id, None)
+            self._writer_locks.pop(id(writer), None)
             writer.close()
             try:
                 await writer.wait_closed()
@@ -702,11 +748,12 @@ class MachiningMonitorSocketServer:
             "analysis.stop",
         }:
             return
-        # self._logger(
-        #     "Analyzer request "
-        #     f"type={message_type} requestId={request_id} sessionId={session_id} "
-        #     f"revisionId={revision_id} result={result} reason={reason}"
-        # )
+        if result != "accepted":
+            self._logger(
+                "Analyzer request "
+                f"type={message_type} requestId={request_id} sessionId={session_id} "
+                f"revisionId={revision_id} result={result} reason={reason}"
+            )
 
     @staticmethod
     def _safe_protocol_reason(exc: BaseException) -> str:
@@ -884,10 +931,10 @@ class MachiningMonitorSocketServer:
         if session is None:
             raise _SocketRequestError("session_unknown", "unknown session")
         try:
-            return await self._call_handler("analysis.stop", payload, "stopped")
-        finally:
             if session.audio is not None:
                 await session.audio.stop()
+            return await self._call_handler("analysis.stop", payload, "stopped")
+        finally:
             self._ended_sessions.add(session_id)
             if len(self._ended_sessions) > 10000:
                 self._ended_sessions.clear()
@@ -924,6 +971,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Directory where socket audio/context sessions are persisted",
     )
     parser.add_argument(
+        "--training-data-root",
+        type=Path,
+        default=PROJECT_ROOT / "runs" / "rtsp" / "training_data",
+        help="Persistent raw/prepared dataset and training-job root for aiMode=1",
+    )
+    parser.add_argument("--training-split", choices=("train", "val", "test"), default="train")
+    parser.add_argument("--training-epochs", type=int, default=1)
+    parser.add_argument("--training-device", choices=("auto", "cpu", "cuda"), default=None)
+    parser.add_argument("--training-with-context", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--training-min-labeled-windows", type=int, default=DEFAULT_MINIMUM_LABELED_WINDOWS)
+    parser.add_argument("--auto-train-on-stop", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--auto-promote", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
         "--certificate",
         type=Path,
         default=DEFAULT_CERTIFICATE,
@@ -942,11 +1002,16 @@ async def _run_server(args: argparse.Namespace) -> None:
     if str(PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJECT_ROOT))
     from Integration.socket_training_bridge import SocketTrainingBridge
+    from Integration.socket_training_coordinator import TrainingCoordinator
 
     if (args.model is None) != (args.checkpoint is None):
         raise ValueError("--model and --checkpoint must be provided together")
     if args.threads < 1:
         raise ValueError("--threads must be positive")
+    if args.training_epochs < 1 or args.training_min_labeled_windows < 1:
+        raise ValueError("training epochs and minimum labelled windows must be positive")
+    if args.auto_train_on_stop and args.model != "cnn":
+        raise ValueError("automatic socket training is only available with --model cnn")
     if args.checkpoint is not None:
         args.checkpoint = args.checkpoint.expanduser().resolve()
         if not args.checkpoint.is_file():
@@ -960,7 +1025,23 @@ async def _run_server(args: argparse.Namespace) -> None:
         model=args.model,
         checkpoint=args.checkpoint,
         device=args.device,
+        minimum_labeled_windows=args.training_min_labeled_windows,
     )
+    coordinator = TrainingCoordinator(
+        data_root=args.training_data_root,
+        split=args.training_split,
+        epochs=args.training_epochs,
+        device=args.training_device or args.device,
+        threads=args.threads,
+        with_context=args.training_with_context,
+        min_labeled_windows=args.training_min_labeled_windows,
+        auto_train=args.auto_train_on_stop,
+        auto_promote=args.auto_promote,
+        status_callback=bridge.update_training_status,
+        checkpoint_callback=bridge.promote_checkpoint,
+        logger=print,
+    )
+    bridge.training_coordinator = coordinator
     server = MachiningMonitorSocketServer(
         host=args.host,
         port=args.port,
@@ -976,10 +1057,12 @@ async def _run_server(args: argparse.Namespace) -> None:
         on_audio=bridge.on_audio_async,
         logger=print,
     )
+    bridge.result_callback = server.publish_result_from_thread
     try:
         await server.serve_forever()
     finally:
         await server.stop()
+        coordinator.close(wait=False)
 
 
 def main(argv: list[str] | None = None) -> int:
