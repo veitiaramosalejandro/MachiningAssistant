@@ -35,6 +35,60 @@ MIN_TRAINING_SECONDS = 600
 MINIMUM_LABELED_WINDOWS = MIN_TRAINING_SECONDS // 5
 MODEL_CLASS_NAMES = ("excellent", "good", "sufficient", "bad", "very_bad", "broken")
 
+# Ground-truth labels received in the CNC context for an ``aiMode=1``
+# learning session.  The score is the operator/API value; ``label_index`` is
+# the zero-based target expected by RawFourClassDataset.
+QUALITY_CLASSIFICATION_TO_SCORE = {
+    "NON-COMPLIANT": 1,
+    "POOR": 2,
+    "COMPLIANT": 3,
+    "GOOD": 4,
+    "EXCELLENT": 5,
+}
+QUALITY_SCORE_TO_DATASET_LABEL = {
+    1: "Non-conforming",
+    2: "Deficient",
+    3: "Conforming",
+    4: "Good",
+    5: "Excellent",
+}
+
+
+def _normalize_quality_classification(value: Any) -> tuple[str, int, int]:
+    """Return canonical label, operator score, and dataset label index."""
+    if isinstance(value, bool):
+        raise ValueError("qualityClassification must be one of the defined labels or scores 1..5")
+    if isinstance(value, int):
+        score = value
+        if score not in QUALITY_SCORE_TO_DATASET_LABEL:
+            raise ValueError("qualityClassification score must be an integer between 1 and 5")
+        label = next(name for name, item in QUALITY_CLASSIFICATION_TO_SCORE.items() if item == score)
+    elif isinstance(value, str):
+        label = value.strip().upper().replace("_", "-")
+        if label not in QUALITY_CLASSIFICATION_TO_SCORE:
+            raise ValueError(
+                "qualityClassification must be NON-COMPLIANT, POOR, COMPLIANT, GOOD, or EXCELLENT"
+            )
+        score = QUALITY_CLASSIFICATION_TO_SCORE[label]
+    else:
+        raise ValueError("qualityClassification must be a label or integer score")
+    return label, score, score - 1
+
+
+def _quality_from_context(raw_context: object) -> tuple[str, int, int] | None:
+    if not isinstance(raw_context, dict):
+        return None
+    candidates = [raw_context]
+    for key in ("context", "Context"):
+        nested = raw_context.get(key)
+        if isinstance(nested, dict):
+            candidates.append(nested)
+    for candidate in candidates:
+        for key in ("qualityClassification", "QualityClassification"):
+            if key in candidate:
+                return _normalize_quality_classification(candidate[key])
+    return None
+
 
 def _checkpoint_contract() -> dict[str, Any]:
     return {
@@ -268,6 +322,70 @@ class SocketTrainingBridge:
         )
         return timeline.for_prediction_window(start, end)
 
+    @staticmethod
+    def _quality_for_window(
+        job: dict[str, Any], start_seconds: float, end_seconds: float
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Resolve one stable ground-truth label for a complete audio window.
+
+        A label must be known at or before the window start. If two different
+        labels occur inside the window, the sample is deliberately rejected as
+        mixed instead of assigning an arbitrary target.
+        """
+        if int(job.get("ai_mode", 0)) != 1:
+            return None, "ai_mode_not_learning"
+        entries = sorted(job.get("_quality_annotations", []), key=lambda item: item["position_seconds"])
+        before = [item for item in entries if item["position_seconds"] <= start_seconds]
+        if not before:
+            return None, "missing_quality_classification"
+        selected = before[-1]
+        inside = [
+            item for item in entries
+            if start_seconds < item["position_seconds"] < end_seconds
+        ]
+        scores = {selected["quality_score"], *(item["quality_score"] for item in inside)}
+        if len(scores) != 1:
+            return None, "mixed_quality_classification"
+        return selected, "eligible"
+
+    @staticmethod
+    def _record_quality_annotation(
+        job: dict[str, Any], raw_context: dict[str, Any], payload: dict[str, Any]
+    ) -> None:
+        normalized = _quality_from_context(raw_context)
+        if normalized is None:
+            return
+        label, score, label_index = normalized
+        position = payload.get("positionSeconds")
+        if (
+            not isinstance(position, (int, float))
+            or isinstance(position, bool)
+            or not math.isfinite(float(position))
+            or float(position) < 0
+        ):
+            # Keep the received quality in the status, but never attach it to
+            # an audio window without a source timeline position.
+            job["latest_quality_classification"] = label
+            job["latest_quality_score"] = score
+            job["latest_quality_label_index"] = label_index
+            job["quality_classification_error"] = "qualityClassification requires positionSeconds"
+            return
+        annotation = {
+            "position_seconds": float(position),
+            "quality_classification": label,
+            "quality_score": score,
+            "quality_label_index": label_index,
+            "sequence": payload.get("sequence"),
+        }
+        job.setdefault("_quality_annotations", []).append(annotation)
+        job["latest_quality_classification"] = label
+        job["latest_quality_score"] = score
+        job["latest_quality_label_index"] = label_index
+        job["quality_classification_error"] = None
+        if label not in job["quality_labels"]:
+            job["quality_labels"].append(label)
+        job["quality_label_scores"][label] = score
+
     def _public_job(self, job: dict[str, Any]) -> dict[str, Any]:
         return {
             key: value for key, value in job.items()
@@ -302,6 +420,8 @@ class SocketTrainingBridge:
                 "execution_id": payload.get("executionId"),
                 "rtsp_url": self._redact_url(str(payload["url"])),
                 "transport": self.transport,
+                "ai_mode": int(payload.get("aiMode", 0)),
+                "learning_session": int(payload.get("aiMode", 0)) == 1,
                 "model_family": "CNN1D-VAE",
                 "training_policy": "continuous_capture_then_batch",
                 "min_training_seconds": MIN_TRAINING_SECONDS,
@@ -323,6 +443,11 @@ class SocketTrainingBridge:
                 "context_output": str(session_dir / "contexts.jsonl"),
                 "latest_context": None,
                 "latest_context_error": None,
+                "latest_raw_context": None,
+                "latest_quality_classification": None,
+                "latest_quality_score": None,
+                "latest_quality_label_index": None,
+                "quality_classification_error": None,
                 "latest_events": [],
                 "latest_context_position_seconds": None,
                 "audio_frames": 0,
@@ -341,6 +466,7 @@ class SocketTrainingBridge:
                 "metadata_events": 0,
                 "quality_labels": [],
                 "quality_label_scores": {},
+                "_quality_annotations": [],
                 "metadata_snapshots": 0,
                 "predictions": 0,
                 "last_prediction": None,
@@ -402,6 +528,8 @@ class SocketTrainingBridge:
             "execution_id": expected["execution_id"],
             "rtsp_url": expected["rtsp_url"],
             "transport": self.transport,
+            "ai_mode": int(payload.get("aiMode", job.get("ai_mode", 0))),
+            "learning_session": int(payload.get("aiMode", job.get("ai_mode", 0))) == 1,
             "session_dir": str(session_dir),
             "output": str(session_dir / "live_predictions.jsonl"),
             "metadata_output": str(session_dir / "session.metadata.json"),
@@ -414,6 +542,12 @@ class SocketTrainingBridge:
             "socket_data_output": str(session_dir / "socket_data.jsonl"),
             "initial_context_output": str(session_dir / "initial_contexts.jsonl"),
             "context_output": str(session_dir / "contexts.jsonl"),
+            "latest_raw_context": job.get("latest_raw_context"),
+            "latest_quality_classification": job.get("latest_quality_classification"),
+            "latest_quality_score": job.get("latest_quality_score"),
+            "latest_quality_label_index": job.get("latest_quality_label_index"),
+            "quality_classification_error": job.get("quality_classification_error"),
+            "_quality_annotations": [],
             "pending_audio": bytearray(),
             "metadata_status": "starting",
             "metadata_return_code": None,
@@ -508,6 +642,12 @@ class SocketTrainingBridge:
             else:
                 raw_context = None
             if isinstance(raw_context, dict):
+                job["latest_raw_context"] = raw_context
+                # Validate the external value even when this is not a
+                # learning session; only aiMode=1 can turn it into y.
+                if _quality_from_context(raw_context) is not None:
+                    if job.get("learning_session"):
+                        self._record_quality_annotation(job, raw_context, payload)
                 position = payload.get("positionSeconds")
                 if (
                     isinstance(position, (int, float))
@@ -597,21 +737,52 @@ class SocketTrainingBridge:
                     writer.setframerate(SAMPLE_RATE_HZ)
                     writer.writeframes(payload)
                 context = job.get("latest_context")
+                quality_annotation, quality_status = self._quality_for_window(
+                    job, start_seconds, end_seconds
+                )
+                training_eligible = (
+                    quality_status == "eligible"
+                    and context is not None
+                    and job.get("ai_mode") == 1
+                )
                 row = {
                     "window_start_seconds": start_seconds,
                     "window_end_seconds": end_seconds,
                     "audio_wav_file": str(Path("audio_windows") / wav_path.name),
                     "context": context,
+                    "source_context": job.get("latest_raw_context"),
                     "context_error": job.get("latest_context_error") if context is None else None,
                     "events": list(job.get("latest_events", [])),
                     "context_position_seconds": job.get("latest_context_position_seconds"),
                     "session_id": session_id,
                     "sequence": job.get("last_sequence"),
+                    "ai_mode": job.get("ai_mode"),
+                    "learning_session": job.get("learning_session", False),
+                    "quality_classification": (
+                        quality_annotation["quality_classification"]
+                        if quality_annotation is not None else None
+                    ),
+                    "quality_score": (
+                        quality_annotation["quality_score"]
+                        if quality_annotation is not None else None
+                    ),
+                    "quality_label_index": (
+                        quality_annotation["quality_label_index"]
+                        if quality_annotation is not None else None
+                    ),
+                    "training_label_status": quality_status,
+                    "training_eligible": training_eligible,
                 }
                 _json_line(Path(job["aligned_training_output"]), row)
                 job["audio_windows"] = index + 1
                 job["audio_frames"] = int(job["audio_frames"]) + WINDOW_FRAMES
                 job["observed_windows"] = int(job["observed_windows"]) + 1
+                if training_eligible:
+                    job["labeled_windows"] = int(job["labeled_windows"]) + 1
+                    job["labeled_duration_seconds"] = int(job["labeled_windows"]) * 5
+                    job["training_ready"] = (
+                        int(job["labeled_windows"]) >= int(job["minimum_labeled_windows"])
+                    )
             job["status"] = "receiving"
             job["metadata_status"] = "running"
             self._write_status(job)

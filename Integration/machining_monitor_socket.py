@@ -382,13 +382,29 @@ async def read_message(reader: asyncio.StreamReader) -> dict[str, Any]:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("invalid UTF-8 JSON envelope") from exc
     typed_message = ReceivedSocketMessage.from_mapping(_require_object(message, "message"))
-
+    if typed_message.payload != {} and typed_message.message_type not in {"analysis.heartbeat"}:
+        print(_redact_for_log(message))
     return {
         "type": typed_message.message_type,
         "requestId": typed_message.request_id,
         "payload": typed_message.payload,
         "version": typed_message.version,
     }
+
+def _redact_for_log(value: Any) -> Any:
+    """Keep protocol diagnostics useful without printing credentials or secrets."""
+    if isinstance(value, dict):
+        safe: dict[str, Any] = {}
+        for key, item in value.items():
+            normalized = str(key).casefold().replace("_", "")
+            if any(marker in normalized for marker in ("password", "secret", "token", "apikey", "privatekey", "credential")):
+                safe[str(key)] = "[redacted]"
+            else:
+                safe[str(key)] = _redact_for_log(item)
+        return safe
+    if isinstance(value, list):
+        return [_redact_for_log(item) for item in value]
+    return value
 
 
 def _validate_start(payload: Payload) -> Payload:
@@ -686,11 +702,11 @@ class MachiningMonitorSocketServer:
             "analysis.stop",
         }:
             return
-        self._logger(
-            "Analyzer request "
-            f"type={message_type} requestId={request_id} sessionId={session_id} "
-            f"revisionId={revision_id} result={result} reason={reason}"
-        )
+        # self._logger(
+        #     "Analyzer request "
+        #     f"type={message_type} requestId={request_id} sessionId={session_id} "
+        #     f"revisionId={revision_id} result={result} reason={reason}"
+        # )
 
     @staticmethod
     def _safe_protocol_reason(exc: BaseException) -> str:

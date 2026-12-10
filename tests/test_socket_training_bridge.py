@@ -63,6 +63,96 @@ def test_machining_monitor_context_is_prepared_for_rtsp_training(tmp_path):
     assert build_stream_feature_vector(row["context"]).tolist() == pytest.approx([490.0, 100.0, 490.0, 364.0, 98.0, 356.72, 32.48])
 
 
+def test_ai_mode_one_pairs_audio_context_and_quality_classification(tmp_path):
+    bridge = SocketTrainingBridge(tmp_path, lambda _message: None)
+    session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
+    bridge.on_start({
+        "sessionId": session_id,
+        "url": "rtsp://127.0.0.1:8555/audio",
+        "origin": "Driver",
+        "aiMode": 1,
+    })
+    bridge.on_data({
+        "sessionId": session_id,
+        "sequence": 1,
+        "kind": "context",
+        "data": {
+            "Machine": "DMG MORI - DMU 50",
+            "Tool": {"DiameterMm": 32.48},
+            "Parameters": {
+                "SpindleSpeed": {"ProgrammedRpm": 490, "AdjustmentPercent": 100, "AdjustedRpm": 490},
+                "FeedRate": {"ProgrammedMmPerMin": 364, "AdjustmentPercent": 98, "AdjustedMmPerMin": 356.72},
+            },
+            "qualityClassification": "EXCELLENT",
+        },
+        "positionSeconds": 0,
+        "aiMode": 1,
+    })
+    bridge.on_audio({"sessionId": session_id, "pcm16le": b"\x00" * WINDOW_BYTES})
+
+    row = json.loads((tmp_path / session_id / "aligned_training.jsonl").read_text(encoding="utf-8"))
+    assert row["learning_session"] is True
+    assert row["quality_classification"] == "EXCELLENT"
+    assert row["quality_score"] == 5
+    assert row["quality_label_index"] == 4
+    assert row["training_label_status"] == "eligible"
+    assert row["training_eligible"] is True
+    assert row["source_context"]["qualityClassification"] == "EXCELLENT"
+    assert bridge.status(session_id)["labeled_windows"] == 1
+
+
+def test_quality_classification_is_not_a_training_label_when_ai_mode_is_not_one(tmp_path):
+    bridge = SocketTrainingBridge(tmp_path, lambda _message: None)
+    session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
+    bridge.on_start({
+        "sessionId": session_id,
+        "url": "rtsp://127.0.0.1:8555/audio",
+        "origin": "Driver",
+        "aiMode": 2,
+    })
+    bridge.on_data({
+        "sessionId": session_id,
+        "sequence": 1,
+        "kind": "context",
+        "data": {
+            "Tool": {"DiameterMm": 32.48},
+            "Parameters": {
+                "SpindleSpeed": {"ProgrammedRpm": 490, "AdjustmentPercent": 100, "AdjustedRpm": 490},
+                "FeedRate": {"ProgrammedMmPerMin": 364, "AdjustmentPercent": 98, "AdjustedMmPerMin": 356.72},
+            },
+            "qualityClassification": 1,
+        },
+        "positionSeconds": 0,
+        "aiMode": 2,
+    })
+    bridge.on_audio({"sessionId": session_id, "pcm16le": b"\x00" * WINDOW_BYTES})
+
+    row = json.loads((tmp_path / session_id / "aligned_training.jsonl").read_text(encoding="utf-8"))
+    assert row["training_label_status"] == "ai_mode_not_learning"
+    assert row["training_eligible"] is False
+    assert bridge.status(session_id)["labeled_windows"] == 0
+
+
+def test_invalid_quality_classification_is_rejected(tmp_path):
+    bridge = SocketTrainingBridge(tmp_path, lambda _message: None)
+    session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
+    bridge.on_start({
+        "sessionId": session_id,
+        "url": "rtsp://127.0.0.1:8555/audio",
+        "origin": "Driver",
+        "aiMode": 1,
+    })
+    with pytest.raises(ValueError, match="qualityClassification"):
+        bridge.on_data({
+            "sessionId": session_id,
+            "sequence": 1,
+            "kind": "context",
+            "data": {"qualityClassification": "UNKNOWN"},
+            "positionSeconds": 0,
+            "aiMode": 1,
+        })
+
+
 def test_current_direct_camel_case_context_is_prepared_for_rtsp_training(tmp_path):
     bridge = SocketTrainingBridge(tmp_path, lambda _message: None)
     session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
