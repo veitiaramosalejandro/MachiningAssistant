@@ -383,6 +383,8 @@ async def read_message(reader: asyncio.StreamReader) -> dict[str, Any]:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("invalid UTF-8 JSON envelope") from exc
     typed_message = ReceivedSocketMessage.from_mapping(_require_object(message, "message"))
+    if typed_message.payload != {} and typed_message.message_type not in {"analysis.heartbeat"}:
+        print(_redact_for_log(message))
     return {
         "type": typed_message.message_type,
         "requestId": typed_message.request_id,
