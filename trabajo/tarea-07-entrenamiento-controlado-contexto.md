@@ -213,10 +213,26 @@ esta regla está en `test_promotion_gate_requires_complete_evaluation_support_an
 
 Suite final: `511 passed, 1 skipped`.
 
-## Siguiente paso pendiente
+## Estado del siguiente paso
 
-Obtener sesiones independientes etiquetadas con calidad 3 para `val` y `test`.
-Después repetir el entrenamiento con soporte suficiente por clase, fijar un
-umbral de F1 macro y un mínimo de muestras por clase acordados para producción,
-revisar la estabilidad del término KL y volver a evaluar la puerta de
-promoción.
+La auditoría posterior no encontró nuevas sesiones utilizables. Las únicas
+carpetas pendientes en `monitor_socket` no tienen audio completo. La sesión
+`7baaf71b-d908-4aa8-b358-5d423ad7da1d` contiene calidades `1, 3 y 5` dentro de
+la misma captura y permanece excluida; no se puede repartir entre `val` y
+`test` ni introducir la clase 1 en este clasificador.
+
+Por tanto, el siguiente paso queda bloqueado por falta de datos externos, no
+por un fallo del código. Actualmente la clase 3 solo aparece en `train`:
+
+```text
+train: clases 2, 3, 4, 5
+val:   clases 2, 4
+test:  clases 2, 4, 5
+```
+
+La puerta de promoción permanece activa y evita sustituir el checkpoint hasta
+que `val` y `test` tengan soporte para las cuatro clases y se cumplan las
+banderas de calibración y validación real.
+
+La especificación de captura pendiente queda documentada en
+`tarea-08-captura-sesiones-calidad-3.md`.

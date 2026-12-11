@@ -1,11 +1,39 @@
 import pytest
 
 from Integration.rtsp_cnc_metadata import (
+    MachiningContextDto,
     STREAM_FEATURE_NAMES,
     StreamCncMetadata,
     StreamFeatureNormalizer,
     build_stream_feature_vector,
 )
+
+
+def direct_machining_context():
+    return {
+        "schemaVersion": 6,
+        "simulation": 0,
+        "contextId": "context-1",
+        "machineId": "machine-1",
+        "driverSessionId": "driver-session-1",
+        "sequence": 12,
+        "occurredAtUtc": "2026-12-11T10:00:00Z",
+        "machineName": "DMG MORI - DMU 50",
+        "partMaterial": 1,
+        "strategy": 1,
+        "toolType": 1,
+        "toolMaterial": 20,
+        "toolDiameterMm": 12.5,
+        "programmedSpindleRpm": 1200,
+        "spindleOverridePercent": 100,
+        "adjustedSpindleRpm": 1200,
+        "programmedFeedMmPerMin": 300,
+        "feedOverridePercent": 95,
+        "adjustedFeedMmPerMin": 285,
+        "actualSpindleRpm": 1198,
+        "actualFeedMmPerMin": 283,
+        "qualityClassification": 4,
+    }
 
 
 def observed_snapshot():
@@ -124,3 +152,30 @@ def test_stream_normalizer_serializes_independent_contract():
 
     assert restored.feature_names == STREAM_FEATURE_NAMES
     assert restored.transform(vector).shape == (len(STREAM_FEATURE_NAMES),)
+
+
+def test_direct_machining_context_dto_uses_real_root_camel_case_names():
+    payload = direct_machining_context()
+    metadata = StreamCncMetadata.from_message(payload)
+
+    assert isinstance(metadata.machining_context, MachiningContextDto)
+    assert metadata.machining_context.adjustedSpindleRpm == 1200
+    assert metadata.machining_context.adjustedFeedMmPerMin == 285
+    assert metadata.machining_context.qualityClassification == 4
+    assert build_stream_feature_vector(payload).tolist() == pytest.approx(
+        [1200.0, 100.0, 1200.0, 300.0, 95.0, 285.0, 12.5]
+    )
+    assert build_stream_feature_vector(metadata.machining_context).tolist() == pytest.approx(
+        [1200.0, 100.0, 1200.0, 300.0, 95.0, 285.0, 12.5]
+    )
+    assert metadata.to_mapping()["adjustedSpindleRpm"] == 1200
+    assert metadata.to_mapping()["adjustedFeedMmPerMin"] == 285
+
+
+def test_direct_machining_context_dto_rejects_missing_adjusted_values():
+    payload = direct_machining_context()
+    payload.pop("adjustedSpindleRpm")
+    payload.pop("adjustedFeedMmPerMin")
+
+    with pytest.raises(ValueError, match="AdjustedRpm, AdjustedMmPerMin"):
+        build_stream_feature_vector(payload)
