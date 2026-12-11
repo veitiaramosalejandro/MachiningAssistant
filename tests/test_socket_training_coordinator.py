@@ -87,6 +87,61 @@ def test_exporter_creates_recorded_quality_layout_without_inventing_labels(tmp_p
     assert "qualityClassification" not in contexts["contexts"][0]["context"]
 
 
+def test_exporter_uses_numeric_machining_activity_from_socket_contract(tmp_path):
+    bridge = SocketTrainingBridge(tmp_path / "sessions", lambda _message: None)
+    bridge.on_start(_start(1))
+    bridge.on_data({
+        "sessionId": SESSION_ID,
+        "sequence": 1,
+        "kind": "context",
+        "data": {
+            "machineState": 2,
+            "machineActivity": 3,
+            "qualityClassification": 4,
+        },
+        "positionSeconds": 0,
+        "aiMode": 1,
+    })
+    bridge.on_audio({"sessionId": SESSION_ID, "pcm16le": b"\x00" * WINDOW_BYTES})
+
+    SocketSessionExporter().export(
+        tmp_path / "sessions" / SESSION_ID,
+        tmp_path / "raw",
+    )
+    events = json.loads(
+        (tmp_path / "raw" / SESSION_ID / "events.json").read_text(encoding="utf-8")
+    )
+    assert events["annotations"][0]["machine_state"] == "machining"
+
+
+def test_exporter_does_not_replace_machining_with_same_position_idle(tmp_path):
+    bridge = SocketTrainingBridge(tmp_path / "sessions", lambda _message: None)
+    bridge.on_start(_start(1))
+    for sequence, activity in ((1, 3), (2, 1)):
+        bridge.on_data({
+            "sessionId": SESSION_ID,
+            "sequence": sequence,
+            "kind": "context",
+            "data": {
+                "machineState": 2 if activity == 3 else 1,
+                "machineActivity": activity,
+                "qualityClassification": 4,
+            },
+            "positionSeconds": 0,
+            "aiMode": 1,
+        })
+    bridge.on_audio({"sessionId": SESSION_ID, "pcm16le": b"\x00" * WINDOW_BYTES})
+
+    SocketSessionExporter().export(
+        tmp_path / "sessions" / SESSION_ID,
+        tmp_path / "raw",
+    )
+    events = json.loads(
+        (tmp_path / "raw" / SESSION_ID / "events.json").read_text(encoding="utf-8")
+    )
+    assert events["annotations"][0]["machine_state"] == "machining"
+
+
 def test_stop_enqueues_export_even_when_automatic_training_is_disabled(tmp_path):
     states = []
     bridge = SocketTrainingBridge(tmp_path / "sessions", lambda _message: None)

@@ -121,8 +121,22 @@ def _canonical_context(raw: object) -> dict[str, Any]:
 
 
 def _machine_state(raw: object) -> str | None:
+    """Return the dataset's machining-activity state from the socket contract.
+
+    MachiningMonitor separates controller execution state from physical
+    activity: ``MachineState.Running`` is numeric value 2, while
+    ``MachineActivity.Machining`` is numeric value 3.  The recorded-quality
+    dataset field is historically named ``machine_state`` but means the
+    physical machining activity, so it must use ``machineActivity`` when the
+    typed socket contract is present.
+    """
     if not isinstance(raw, dict):
         return None
+    activity = _value(raw, "machineActivity", "MachineActivity", "machine_activity")
+    if isinstance(activity, int) and not isinstance(activity, bool):
+        return "machining" if activity == 3 else None
+    if isinstance(activity, str) and activity.strip():
+        return "machining" if activity.strip().casefold() == "machining" else None
     value = _value(raw, "machineState", "MachineState", "machine_state")
     return value.strip().lower() if isinstance(value, str) and value.strip() else None
 
@@ -234,12 +248,17 @@ class SocketSessionExporter:
                 continue
             if quality is not None:
                 label, score, _ = quality
-                annotations[position] = {
+                annotation = {
                     "timestamp_seconds": position,
                     "machine_state": _machine_state(raw),
                     "quality": score,
                     "quality_classification": label,
                 }
+                # Playback may send a final Idle snapshot at the same
+                # position as the machining snapshot.  It must not erase the
+                # last valid Machining annotation for the recorded window.
+                if position not in annotations or annotation["machine_state"] is not None:
+                    annotations[position] = annotation
 
         context_document = {
             "schema_version": 1,
