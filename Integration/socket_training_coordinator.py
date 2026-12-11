@@ -36,6 +36,7 @@ WINDOW_FRAMES = SAMPLE_RATE_HZ * 5
 FRAME_BYTES = CHANNELS * SAMPLE_WIDTH
 SPLIT_FIELDS = ("recording_id", "source_recording_id", "split")
 VALID_SPLITS = {"train", "val", "test", "exclude"}
+PROMOTION_SPLITS = ("val", "test")
 
 _STRATEGY_NAMES = {
     0: "Unknown", 1: "Roughing", 2: "SemiFinishing", 3: "Finishing",
@@ -264,6 +265,37 @@ def _aligned_training_export(session_dir: Path) -> tuple[dict[float, dict[str, A
             "quality_classification": quality[0],
         }
     return contexts, annotations
+
+
+def _promotion_blockers(metrics_path: Path) -> list[str]:
+    """Return explicit reasons why a trained checkpoint cannot be promoted."""
+    try:
+        metrics = json.loads(Path(metrics_path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"cannot read metrics: {type(exc).__name__}"]
+    if not isinstance(metrics, dict):
+        return ["metrics must be a JSON object"]
+
+    class_names = metrics.get("class_names")
+    label_counts = metrics.get("label_counts")
+    blockers: list[str] = []
+    if not isinstance(class_names, list) or not class_names or not all(isinstance(name, str) for name in class_names):
+        return ["metrics.class_names is missing or invalid"]
+    if not isinstance(label_counts, dict):
+        return ["metrics.label_counts is missing or invalid"]
+    for split in PROMOTION_SPLITS:
+        counts = label_counts.get(split)
+        if not isinstance(counts, list) or len(counts) != len(class_names):
+            blockers.append(f"{split} label counts do not cover the configured classes")
+            continue
+        missing = [name for name, count in zip(class_names, counts) if not isinstance(count, int) or count < 1]
+        if missing:
+            blockers.append(f"{split} has no labelled support for classes: {', '.join(missing)}")
+    if metrics.get("scores_calibrated") is not True:
+        blockers.append("scores_calibrated is false")
+    if metrics.get("validated_for_real_machine_faults") is not True:
+        blockers.append("validated_for_real_machine_faults is false")
+    return blockers
 
 
 class SocketSessionExporter:
@@ -533,6 +565,15 @@ class TrainingCoordinator:
             self._status(session_id, "completed", "Training completed", prepared_dir=str(prepared),
                          metrics_file=str(metrics[-1]), checkpoint_file=str(checkpoint), training_log=str(log_path))
             if self.auto_promote and self.checkpoint_callback is not None:
+                blockers = _promotion_blockers(metrics[-1])
+                if blockers:
+                    message = "Training completed; checkpoint promotion blocked"
+                    self.logger(f"{session_id}: {message}: {'; '.join(blockers)}")
+                    self._status(session_id, "completed", message, prepared_dir=str(prepared),
+                                 metrics_file=str(metrics[-1]), checkpoint_file=str(checkpoint),
+                                 training_log=str(log_path), promotion_blocked=True,
+                                 promotion_blockers=blockers)
+                    return
                 self.checkpoint_callback(checkpoint)
                 self._status(session_id, "promoted", "Training completed and checkpoint promoted",
                              prepared_dir=str(prepared), metrics_file=str(metrics[-1]),

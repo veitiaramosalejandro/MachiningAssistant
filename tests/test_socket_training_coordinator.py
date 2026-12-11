@@ -5,6 +5,7 @@ from Integration.socket_training_coordinator import (
     SocketSessionExporter,
     TrainingCoordinator,
     _canonical_context,
+    _promotion_blockers,
 )
 
 
@@ -250,6 +251,39 @@ def test_canonical_context_maps_numeric_material_enums_when_designation_is_missi
     assert context["Tool"]["Material"] == "CementedCarbide"
     assert context["Tool"]["Type"] == "EndMill"
     assert context["Strategy"] == "Finishing"
+
+
+def test_promotion_gate_requires_complete_evaluation_support_and_flags(tmp_path):
+    metrics = tmp_path / "metrics.json"
+    metrics.write_text(json.dumps({
+        "class_names": ["2", "3", "4", "5"],
+        "label_counts": {
+            "train": [28, 80, 65, 8],
+            "val": [36, 0, 27, 0],
+            "test": [4, 0, 30, 83],
+        },
+        "scores_calibrated": False,
+        "validated_for_real_machine_faults": False,
+    }), encoding="utf-8")
+
+    blockers = _promotion_blockers(metrics)
+
+    assert "val has no labelled support for classes: 3, 5" in blockers
+    assert "test has no labelled support for classes: 3" in blockers
+    assert "scores_calibrated is false" in blockers
+    assert "validated_for_real_machine_faults is false" in blockers
+
+
+def test_promotion_gate_allows_only_complete_and_validated_metrics(tmp_path):
+    metrics = tmp_path / "metrics.json"
+    metrics.write_text(json.dumps({
+        "class_names": ["2", "3", "4", "5"],
+        "label_counts": {"val": [10, 10, 10, 10], "test": [10, 10, 10, 10]},
+        "scores_calibrated": True,
+        "validated_for_real_machine_faults": True,
+    }), encoding="utf-8")
+
+    assert _promotion_blockers(metrics) == []
 
 
 def test_stop_enqueues_export_even_when_automatic_training_is_disabled(tmp_path):

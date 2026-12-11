@@ -190,12 +190,33 @@ El mejor checkpoint fue la época 2:
 La clase 5 ya tiene soporte suficiente en `test`, pero la clase 3 continúa sin
 soporte en `val/test`. El modelo no se promociona; los scores siguen sin
 calibrar y la ejecución no valida fallos reales de máquina. La suite completa
-posterior al cambio terminó con `509 passed, 1 skipped`.
+posterior al cambio terminó con `511 passed, 1 skipped`.
 
-## Siguiente paso
+## Implementación del siguiente paso
 
-Incorporar sesiones etiquetadas de calidad 3 para `val` y `test`, y más sesiones
-de calidad 5 para obtener soporte suficiente. Después repetir el entrenamiento
-con una partición por sesión equilibrada, revisar la estabilidad del término KL
-y aplicar un criterio de promoción basado en F1 macro, soporte mínimo por clase
-y matriz de confusión.
+La auditoría no encontró una sesión independiente de calidad 3 para `val` o
+`test`. La única sesión adicional contiene conjuntamente las clases 1, 3 y 5;
+se mantiene excluida porque dividirla entre particiones produciría fuga y la
+clase 1 no pertenece al clasificador de cuatro clases.
+
+Como control de seguridad, `Integration/socket_training_coordinator.py` ahora
+evalúa `_promotion_blockers(metrics.json)` antes de llamar a
+`checkpoint_callback`. La promoción automática queda bloqueada si:
+
+- `val` o `test` carecen de soporte para cualquiera de las clases configuradas.
+- `scores_calibrated` no es `true`.
+- `validated_for_real_machine_faults` no es `true`.
+
+El entrenamiento exploratorio continúa permitido para producir métricas, pero
+un resultado como v6 no puede sustituir el checkpoint activo. La prueba de
+esta regla está en `test_promotion_gate_requires_complete_evaluation_support_and_flags`.
+
+Suite final: `511 passed, 1 skipped`.
+
+## Siguiente paso pendiente
+
+Obtener sesiones independientes etiquetadas con calidad 3 para `val` y `test`.
+Después repetir el entrenamiento con soporte suficiente por clase, fijar un
+umbral de F1 macro y un mínimo de muestras por clase acordados para producción,
+revisar la estabilidad del término KL y volver a evaluar la puerta de
+promoción.
