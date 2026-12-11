@@ -227,6 +227,45 @@ def _atomic_lines(path: Path, lines: list[str]) -> None:
             Path(temporary).unlink(missing_ok=True)
 
 
+def _aligned_training_export(session_dir: Path) -> tuple[dict[float, dict[str, Any]], dict[float, dict[str, Any]]]:
+    """Read window-level labels when the bridge already aligned them to audio.
+
+    Some historical socket captures repeated ``positionSeconds=0`` while the
+    bridge still persisted the correct per-window information in
+    ``aligned_training.jsonl``.  Prefer that aligned artifact so a changing
+    quality label is never silently propagated to the whole recording.
+    """
+    path = session_dir / "aligned_training.jsonl"
+    if not path.is_file():
+        return {}, {}
+    contexts: dict[float, dict[str, Any]] = {}
+    annotations: dict[float, dict[str, Any]] = {}
+    for row in _jsonl(path):
+        if row.get("training_eligible") is not True:
+            continue
+        position = _finite_position(row.get("window_start_seconds"))
+        raw = row.get("source_context")
+        if position is None or not isinstance(raw, dict):
+            continue
+        try:
+            quality = _quality_from_context(raw)
+        except ValueError:
+            continue
+        score = row.get("quality_score")
+        if quality is None or isinstance(score, bool) or not isinstance(score, int) or quality[1] != score:
+            continue
+        context = _canonical_context(raw)
+        if context:
+            contexts[position] = context
+        annotations[position] = {
+            "timestamp_seconds": position,
+            "machine_state": _machine_state(raw),
+            "quality": quality[1],
+            "quality_classification": quality[0],
+        }
+    return contexts, annotations
+
+
 class SocketSessionExporter:
     """Convert one stopped bridge directory into one recorded data folder."""
 
@@ -297,6 +336,11 @@ class SocketSessionExporter:
                 # last valid Machining annotation for the recorded window.
                 if position not in annotations or annotation["machine_state"] is not None:
                     annotations[position] = annotation
+
+        aligned_contexts, aligned_annotations = _aligned_training_export(session_dir)
+        if aligned_annotations:
+            contexts.update(aligned_contexts)
+            annotations = aligned_annotations
 
         context_document = {
             "schema_version": 1,

@@ -91,7 +91,7 @@ siendo correctamente falsos.
 - Se generaron `best.pt`, `last.pt`, `final.pt`, `metrics.json`,
   `training_config.json`, `data_manifest.json`, predicciones y checkpoints por
   época.
-- Suite raíz: `507 passed, 1 skipped`.
+- Suite raíz: `509 passed, 1 skipped`.
 - No se modificaron sesiones en vivo.
 - No se promocionó ningún checkpoint.
 
@@ -103,9 +103,99 @@ Antes de una promoción se necesita ampliar las sesiones etiquetadas y rehacer
 la partición por sesión para que `val` y `test` contengan las cuatro clases,
 además de revisar la estabilidad del término KL.
 
+## Reejecución con sesiones exportadas pendientes
+
+Se revisaron las sesiones existentes fuera de `source_splits.csv`. Se
+incorporaron únicamente sesiones etiquetadas ya exportadas, sin crear etiquetas
+ni modificar audio:
+
+- `ed27d6e2-2e73-4a57-aa19-e870021120d6`: calidad 2, asignada a `val`.
+- `f466e11a-efde-4bc2-a9ec-2bddc5afe2f9`: calidad 5, asignada a `test`.
+
+La sesión de calidad 3 continúa únicamente en `train`; por ello, el criterio
+de cobertura completa de cuatro clases todavía no se cumple. Además, las
+sesiones disponibles proceden del flujo simulado y no demuestran todavía
+rendimiento sobre fallos reales de una máquina.
+
+Se generó el dataset inmutable `segments_5s_v5`:
+
+```text
+Ventanas totales: 273
+train: 181
+val: 58  (calidades 2, 4)
+test: 34 (calidades 2, 4, 5)
+Colas incompletas: 0
+Contexto de train no vacío: 181/181
+Dimensión del contexto: 28
+```
+
+La nueva ejecución quedó en:
+
+`runs/rtsp/training_data/training_context_rebalanced_v5/train/2026-12-11_15-53-24_386678/classification/cnn`
+
+Configuración: CNN1D-VAE con contexto, CPU, 3 épocas, batch 1, semilla 42,
+`reconstruction_weight=0` y sin promoción automática.
+
+| Conjunto | Accuracy | F1 macro | Balanced accuracy | Muestras |
+|---|---:|---:|---:|---:|
+| Validación | 0.3793 | 0.2444 | 0.5000 | 58 |
+| Test | 0.0294 | 0.0167 | 0.0115 | 34 |
+
+El mejor checkpoint fue la época 2. La matriz de validación ya incluye soporte
+para las clases 2 y 4, pero las clases 3 y 5 siguen sin soporte en `val`; en
+`test`, la clase 5 solo tiene una muestra. El término KL vuelve a crecer de
+forma importante durante el entrenamiento. Por tanto, el checkpoint no se
+promociona y `scores_calibrated=false` y
+`validated_for_real_machine_faults=false` permanecen correctamente falsos.
+
+## Segunda reejecución con alineación por ventana
+
+La auditoría de `monitor_socket` encontró tres sesiones con audio completo que
+no estaban exportadas a `raw`. El socket repetía `positionSeconds=0` y mezclaba
+calidades, pero `aligned_training.jsonl` conservaba la etiqueta y el contexto
+para cada ventana. Se modificó `SocketSessionExporter` para preferir ese
+artefacto alineado cuando existe, sin propagar una etiqueta a ventanas que no
+la tienen.
+
+Sesiones incorporadas:
+
+- `18baa0c8-9dc5-4de3-b639-8ccb27a31103`: 5 ventanas de calidad 4, `val`.
+- `85596ee0-37ac-4204-b225-67c5cb84b482`: 83 ventanas de calidad 4/5, `test`.
+- `7baaf71b-d908-4aa8-b358-5d423ad7da1d`: excluida porque mezcla calidad 1,
+  3 y 5, y la clase 1 no pertenece al clasificador de cuatro clases.
+
+Se generó `segments_5s_v6` con:
+
+```text
+Ventanas utilizables: 361
+train: 181  (2, 3, 4, 5)
+val: 63     (2, 4)
+test: 117   (2, 4, 5)
+Colas incompletas: 0
+Contexto de train no vacío: 181/181
+Dimensión del contexto: 28
+```
+
+El entrenamiento alineado quedó en:
+
+`runs/rtsp/training_data/training_context_aligned_v6/train/2026-12-11_16-05-10_825044/classification/cnn`
+
+El mejor checkpoint fue la época 2:
+
+| Conjunto | Accuracy | F1 macro | Balanced accuracy | Muestras |
+|---|---:|---:|---:|---:|
+| Validación | 0.3651 | 0.2255 | 0.4259 | 63 |
+| Test | 0.0342 | 0.0242 | 0.0232 | 117 |
+
+La clase 5 ya tiene soporte suficiente en `test`, pero la clase 3 continúa sin
+soporte en `val/test`. El modelo no se promociona; los scores siguen sin
+calibrar y la ejecución no valida fallos reales de máquina. La suite completa
+posterior al cambio terminó con `509 passed, 1 skipped`.
+
 ## Siguiente paso
 
-Capturar o incorporar nuevas sesiones reales con etiquetas 2, 3, 4 y 5 en
-`train`, `val` y `test`, sin mezclar ventanas de una misma sesión entre
-particiones. Después repetir el entrenamiento con un criterio de promoción
-basado en F1 macro y una matriz de confusión con soporte suficiente por clase.
+Incorporar sesiones etiquetadas de calidad 3 para `val` y `test`, y más sesiones
+de calidad 5 para obtener soporte suficiente. Después repetir el entrenamiento
+con una partición por sesión equilibrada, revisar la estabilidad del término KL
+y aplicar un criterio de promoción basado en F1 macro, soporte mínimo por clase
+y matriz de confusión.

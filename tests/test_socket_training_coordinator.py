@@ -146,6 +146,42 @@ def test_exporter_does_not_replace_machining_with_same_position_idle(tmp_path):
     assert events["annotations"][0]["machine_state"] == "machining"
 
 
+def test_exporter_prefers_window_aligned_training_labels(tmp_path):
+    bridge = SocketTrainingBridge(tmp_path / "sessions", lambda _message: None)
+    bridge.on_start(_start(1))
+    bridge.on_audio({"sessionId": SESSION_ID, "pcm16le": b"\x00" * WINDOW_BYTES})
+    aligned = {
+        "window_start_seconds": 0.0,
+        "window_end_seconds": 5.0,
+        "training_eligible": True,
+        "quality_score": 3,
+        "source_context": {
+            "machineState": 2,
+            "machineActivity": 3,
+            "qualityClassification": 3,
+            "operation": "Finishing",
+        },
+    }
+    (tmp_path / "sessions" / SESSION_ID / "aligned_training.jsonl").write_text(
+        json.dumps(aligned) + "\n", encoding="utf-8"
+    )
+
+    SocketSessionExporter().export(
+        tmp_path / "sessions" / SESSION_ID,
+        tmp_path / "raw",
+    )
+    recording = tmp_path / "raw" / SESSION_ID
+    events = json.loads((recording / "events.json").read_text(encoding="utf-8"))
+    contexts = json.loads((recording / "contexts.json").read_text(encoding="utf-8"))
+    assert events["annotations"] == [{
+        "timestamp_seconds": 0.0,
+        "machine_state": "machining",
+        "quality": 3,
+        "quality_classification": "COMPLIANT",
+    }]
+    assert contexts["contexts"][0]["context"]["Operation"] == "Finishing"
+
+
 def test_exporter_maps_machining_context_dto_fields_without_deriving_values(tmp_path):
     bridge = SocketTrainingBridge(tmp_path / "sessions", lambda _message: None)
     bridge.on_start(_start(1))
