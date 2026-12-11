@@ -19,15 +19,18 @@ from typing import Any, Mapping
 import numpy as np
 
 
-STREAM_FEATURE_SCHEMA_VERSION = 1
+# Version 2 uses the names of the direct MachiningContextDto contract. The
+# numeric order is unchanged, but version 1 artifacts used legacy stream names
+# and must not be silently reused with the current DTO contract.
+STREAM_FEATURE_SCHEMA_VERSION = 2
 STREAM_FEATURE_NAMES = (
-    "ProgrammedRpm",
-    "SpindleAdjustmentPercent",
-    "AdjustedRpm",
-    "ProgrammedMmPerMin",
-    "FeedAdjustmentPercent",
-    "AdjustedMmPerMin",
-    "ToolDiameterMm",
+    "programmedSpindleRpm",
+    "spindleOverridePercent",
+    "adjustedSpindleRpm",
+    "programmedFeedMmPerMin",
+    "feedOverridePercent",
+    "adjustedFeedMmPerMin",
+    "toolDiameterMm",
 )
 
 

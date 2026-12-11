@@ -137,9 +137,9 @@ def test_stream_model_vector_uses_received_cnc_fields_not_quality():
     second = build_stream_feature_vector(payload)
 
     assert list(STREAM_FEATURE_NAMES) == [
-        "ProgrammedRpm", "SpindleAdjustmentPercent", "AdjustedRpm",
-        "ProgrammedMmPerMin", "FeedAdjustmentPercent", "AdjustedMmPerMin",
-        "ToolDiameterMm",
+        "programmedSpindleRpm", "spindleOverridePercent", "adjustedSpindleRpm",
+        "programmedFeedMmPerMin", "feedOverridePercent", "adjustedFeedMmPerMin",
+        "toolDiameterMm",
     ]
     assert first.tolist() == pytest.approx(second.tolist())
     assert first.tolist() == pytest.approx([2546.0, 100.0, 2546.0, 9170.0, 54.11, 4962.0, 25.0])
@@ -177,5 +177,5 @@ def test_direct_machining_context_dto_rejects_missing_adjusted_values():
     payload.pop("adjustedSpindleRpm")
     payload.pop("adjustedFeedMmPerMin")
 
-    with pytest.raises(ValueError, match="AdjustedRpm, AdjustedMmPerMin"):
+    with pytest.raises(ValueError, match="adjustedSpindleRpm, adjustedFeedMmPerMin"):
         build_stream_feature_vector(payload)
