@@ -2,9 +2,11 @@
 
 ## Estado
 
-Bloqueada por falta de nuevas sesiones etiquetadas. No se han fabricado datos,
-no se han duplicado sesiones y no se ha dividido la sesión mixta existente
-entre particiones.
+La cobertura de sesiones y clases ya está resuelta para el dataset de audio,
+pero la tarea sigue bloqueada para entrenamiento con contexto CNC. Se
+asignaron sesiones completas e independientes a `val` y `test`; no se
+fabricaron datos, no se duplicaron sesiones y no se dividió ninguna sesión
+mixta entre particiones.
 
 ## Evidencia actual
 
@@ -62,12 +64,37 @@ soporte de calidad 3 en `val` y `test`.
 
 Pruebas del validador: `7 passed`. Suite completa: `518 passed, 1 skipped`.
 
+También se añadió `Dataset/Preprocessing/task08_preflight.py`. Esta auditoría
+read-only comprueba el audio PCM16, las anotaciones de calidad, la actividad de
+mecanizado, la independencia de los `source_recording_id` y la presencia de
+los campos ajustados requeridos por el contrato RTSP. No convierte valores
+actuales en ajustados ni crea etiquetas.
+
+Ejecución actual:
+
+```powershell
+& .venv\Scripts\python.exe Dataset\Preprocessing\task08_preflight.py `
+  --raw-dir runs\rtsp\training_data\raw `
+  --split-csv runs\rtsp\training_data\source_splits.csv `
+  --output runs\rtsp\training_data\task08_preflight.json
+```
+
+Resultado actual: `ready_for_task08=false` únicamente por
+`context_features_incomplete`. Las sesiones tienen audio y calidad, pero las
+22 sesiones activas no contienen `AdjustedRpm` y/o `AdjustedMmPerMin` en sus
+contextos exportados.
+
 ## Datos necesarios
 
 Se necesitan al menos dos sesiones independientes de calidad 3:
 
 1. Una sesión completa asignable a `val`.
 2. Otra sesión completa asignable a `test`.
+
+Estas sesiones ya están disponibles y asignadas:
+
+- `6fc4e616-d235-408d-96ef-4161051e162a` → `val`, 3 ventanas de calidad 3.
+- `5320fe22-2a9e-4927-95c5-55b4f1c52529` → `test`, 2 ventanas de calidad 3.
 
 Cada sesión debe incluir:
 
@@ -98,9 +125,12 @@ un único split o excluirse del experimento de cuatro clases.
   --data-dir runs\rtsp\training_data\raw `
   --split-csv runs\rtsp\training_data\source_splits.csv `
   --segment-seconds 5 `
-  --output runs\rtsp\training_data\segments_5s_v7
+  --output runs\rtsp\training_data\segments_5s_v7_final
 ```
 
-Después de validar el dataset v7 se debe repetir el entrenamiento contextual,
-revisar la matriz de confusión y aplicar la puerta de promoción antes de cargar
-el checkpoint.
+El dataset generado contiene `train=236`, `val=67`, `test=118` ventanas y la
+validación de cobertura devuelve `ready_for_training=true`. Antes de repetir
+el entrenamiento contextual hay que corregir el productor/exportador para que
+envíe y persista `AdjustedRpm` y `AdjustedMmPerMin`. Después se debe repetir el
+preflight, entrenar, revisar la matriz de confusión y aplicar la puerta de
+promoción antes de cargar el checkpoint.
