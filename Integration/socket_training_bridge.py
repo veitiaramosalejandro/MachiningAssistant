@@ -513,7 +513,14 @@ class SocketTrainingBridge:
                     "context_used_by_model": job["model_context_used"],
                 }
             Path(job["audio_windows_output"]).mkdir(parents=True, exist_ok=True)
-            job["_model_streamer"] = self._new_model_streamer(session_id)
+            # Learning sessions only capture ground-truth annotations.  A
+            # classifier is created for Automatic/inference sessions so a
+            # prediction can never be mistaken for a training target.
+            job["_model_streamer"] = (
+                self._new_model_streamer(session_id)
+                if int(job["ai_mode"]) == 2
+                else None
+            )
             self._sessions[session_id] = job
             self._initial_context_payloads[session_id] = {}
             self._write_status(job)
@@ -588,7 +595,11 @@ class SocketTrainingBridge:
             "_model_streamer": None,
         })
         job.pop("stopped_at", None)
-        job["_model_streamer"] = self._new_model_streamer(session_id)
+        job["_model_streamer"] = (
+            self._new_model_streamer(session_id)
+            if int(job["ai_mode"]) == 2
+            else None
+        )
         return job
 
     @staticmethod

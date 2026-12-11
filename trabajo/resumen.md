@@ -176,7 +176,10 @@ Y al terminar:
 }
 ```
 
-Estos mensajes de entrenamiento serían una ampliación propuesta; actualmente el socket captura datos y ejecuta inferencia, pero todavía no dispone del flujo completo `training.status`/`training.completed`.
+Estos mensajes de entrenamiento siguen siendo una ampliación propuesta: los
+estados actuales se persisten en `session.metadata.json` y se actualizan por el
+coordinador en segundo plano, pero todavía no se publican como frames
+`training.status`/`training.completed` por el socket.
 
 ## Resumen sencillo
 

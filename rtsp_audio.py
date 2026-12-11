@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import os
 import re
-import select
+import queue
 import subprocess
 import threading
 import time
@@ -78,6 +78,8 @@ class RTSPAudioSource:
         self._chunk_bytes = self.chunk_frames*self._frame_bytes
         self._process = None
         self._stderr_thread = None
+        self._stdout_thread = None
+        self._stdout_queue = queue.Queue()
         self._stderr = bytearray()
         self._buffer = bytearray()
         self._received_bytes = 0
@@ -97,6 +99,23 @@ class RTSPAudioSource:
                 return
             self._stderr.extend(data)
             del self._stderr[:-16384]
+
+    def _drain_stdout(self):
+        """Read FFmpeg stdout in a worker thread.
+
+        ``select.select`` cannot wait on anonymous Windows pipes.  Keeping
+        the blocking pipe read outside the consumer thread makes the same
+        adapter work on Windows and POSIX while preserving the public timeout
+        contract in ``_read_chunk``.
+        """
+        try:
+            while True:
+                data = self._process.stdout.read(4096)
+                if not data:
+                    break
+                self._stdout_queue.put(data)
+        finally:
+            self._stdout_queue.put(None)
 
     def _diagnostic(self):
         message = bytes(self._stderr).decode('utf-8', errors='replace').strip()
@@ -129,6 +148,8 @@ class RTSPAudioSource:
             raise RTSPAudioError('FFmpeg could not be started; check its path and executable permission') from None
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self._stderr_thread.start()
+        self._stdout_thread = threading.Thread(target=self._drain_stdout, daemon=True)
+        self._stdout_thread.start()
         return self
 
     def __iter__(self):
@@ -151,16 +172,17 @@ class RTSPAudioSource:
             remaining = deadline-time.monotonic()
             if remaining <= 0:
                 self._fail(f'No decoded RTSP audio arrived for {self.timeout:g} seconds')
-            ready, _, _ = select.select([self._process.stdout], [], [], remaining)
-            if not ready:
+            try:
+                data = self._stdout_queue.get(timeout=remaining)
+            except queue.Empty:
                 self._fail(f'No decoded RTSP audio arrived for {self.timeout:g} seconds')
-            data = os.read(self._process.stdout.fileno(), self._chunk_bytes-len(self._buffer))
-            if data:
-                self._buffer.extend(data)
-                self._received_bytes += len(data)
-                deadline = time.monotonic()+self.timeout
-                continue
-            self._eof = True
+            if data is None:
+                self._eof = True
+                break
+            self._buffer.extend(data)
+            self._received_bytes += len(data)
+            deadline = time.monotonic()+self.timeout
+        if self._eof:
             try:
                 code = self._process.wait(timeout=self.timeout)
             except subprocess.TimeoutExpired:
@@ -196,6 +218,8 @@ class RTSPAudioSource:
                 process.wait()
         if self._stderr_thread is not None:
             self._stderr_thread.join(timeout=1)
+        if self._stdout_thread is not None:
+            self._stdout_thread.join(timeout=1)
         process.stdout.close()
         process.stderr.close()
 

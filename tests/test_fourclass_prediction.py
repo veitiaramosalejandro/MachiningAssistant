@@ -79,7 +79,7 @@ def test_full_wav_reuses_saved_normalizer_and_shared_padding(tmp_path, monkeypat
 
     monkeypatch.setattr(fourclass_data, 'fit_normalizer', forbidden)
     monkeypatch.setattr(fourclass_data, 'load_class_names', forbidden, raising=False)
-    engine = prediction.WavClassifier(checkpoint, family, TinyClassifier, TinyConfig)
+    engine = prediction.WavClassifier(checkpoint, family, TinyClassifier, TinyConfig, device='cpu')
     result = engine.predict_wav(wav)
     assert tuple(engine.model.received.shape) == (1, length, 2)
     np.testing.assert_array_equal(engine.model.received[0, :220500, 0].numpy(), np.ones(220500))

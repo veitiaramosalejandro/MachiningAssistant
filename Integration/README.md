@@ -105,10 +105,11 @@ MachiningMonitor. El modo `monitor-socket` de `main.py` reúne ambos pasos:
   --device cpu
 ```
 
-Cada ventana completa de cinco segundos se conserva en `audio_windows/` y se
-clasifica con `StreamingClassifier`. Las predicciones se escriben en
-`live_predictions.jsonl`; `aligned_training.jsonl` conserva el audio y el
-contexto observado para una posterior preparación de datos.
+Cada ventana completa de cinco segundos se conserva en `audio_windows/`.
+Solo las sesiones `aiMode=2` se clasifican con `StreamingClassifier` y
+escriben predicciones en `live_predictions.jsonl`; `aiMode=1` conserva el
+audio, las etiquetas reales y el contexto observado en
+`aligned_training.jsonl` para la posterior preparación de datos.
 
 Cuando `analysis.start.payload.aiMode == 1`, el servicio considera la sesión
 una captura de aprendizaje para CNN1D-VAE. Si el contexto de `analysis.data`
@@ -117,7 +118,9 @@ de las features: `EXCELLENT=5`, `GOOD=4`, `COMPLIANT=3`, `POOR=2` y
 `NON-COMPLIANT=1`. También se guarda el índice cero-based compatible con
 `fourclass_data.py` (`score - 1`). Una ventana solo queda
 `training_eligible=true` cuando tiene audio completo, contexto válido y una
-etiqueta estable; no se entrena automáticamente ni se usa `event.quality`.
+etiqueta estable; no se usa `event.quality`. Al recibir `analysis.stop`, el
+coordinador puede exportar la sesión y encolarla para entrenamiento en segundo
+plano cuando se inicia con `--auto-train-on-stop`.
 
 默认设备为 `--device auto`：启动时实际执行一次 CUDA 分配、矩阵计算和同步，成功后使用 GPU，否则说明原因并回退 CPU。`--device cpu` 固定使用 CPU，`--device cuda` 则要求 CUDA 检查通过，失败会直接报告错误。训练入口、推理入口、独立模拟脚本和分类验证脚本都接受这三个选择。日志及 JSON 结果中的 `device` 记录实际使用的设备。
 

@@ -225,6 +225,7 @@ def test_socket_bridge_runs_loaded_classifier_for_each_complete_window(tmp_path)
         "sessionId": session_id,
         "url": "rtsp://127.0.0.1:8555/audio",
         "origin": "Driver",
+        "aiMode": 2,
     })
 
     bridge.on_audio({"sessionId": session_id, "pcm16le": b"\x00" * WINDOW_BYTES})
@@ -236,6 +237,26 @@ def test_socket_bridge_runs_loaded_classifier_for_each_complete_window(tmp_path)
     assert row["model_family"] == "CNN1D-VAE"
     assert row["input_mode"] == "machining_monitor_socket"
     assert bridge.status(session_id)["predictions"] == 1
+
+
+def test_ai_mode_one_does_not_run_loaded_classifier(tmp_path):
+    bridge = SocketTrainingBridge(
+        tmp_path,
+        lambda _message: None,
+        predictor=_FakeSocketPredictor(),
+    )
+    session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
+    bridge.on_start({
+        "sessionId": session_id,
+        "url": "rtsp://127.0.0.1:8555/audio",
+        "origin": "Driver",
+        "aiMode": 1,
+    })
+
+    bridge.on_audio({"sessionId": session_id, "pcm16le": b"\x00" * WINDOW_BYTES})
+
+    assert bridge.status(session_id)["predictions"] == 0
+    assert not (tmp_path / session_id / "live_predictions.jsonl").exists()
 
 
 def test_existing_active_session_is_restored_without_duplicate_initial_context(tmp_path):

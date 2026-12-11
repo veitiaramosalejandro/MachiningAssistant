@@ -50,7 +50,7 @@ def test_checkpoint_reuses_normalizer_and_restores_logits(saved_checkpoint):
     with torch.inference_mode():
         logits = model(torch.from_numpy((signal-mean)/scale), reconstruct=False)["logits"]
         expected_scores = torch.softmax(logits, dim=-1).numpy()
-    engine = StateEngine.from_checkpoint(path)
+    engine = StateEngine.from_checkpoint(path, device='cpu')
     result = engine.predict_windows(signal)
     np.testing.assert_allclose(result["logits"], logits.numpy(), rtol=0, atol=0)
     np.testing.assert_allclose(result["class_scores"], expected_scores, rtol=0, atol=0)
@@ -62,7 +62,7 @@ def test_checkpoint_reuses_normalizer_and_restores_logits(saved_checkpoint):
 
 
 def test_single_window_is_deterministic_and_decoder_is_not_called(saved_checkpoint):
-    engine = StateEngine.from_checkpoint(saved_checkpoint[0])
+    engine = StateEngine.from_checkpoint(saved_checkpoint[0], device='cpu')
     signal = physical_windows()[0]
     with patch.object(engine.model.vae.decoder, "forward", side_effect=AssertionError("Decoder called")):
         first = engine.predict_windows(signal)
@@ -73,7 +73,7 @@ def test_single_window_is_deterministic_and_decoder_is_not_called(saved_checkpoi
 
 
 def test_rate_shape_nonfinite_and_raw_integer_audio_are_rejected(saved_checkpoint):
-    engine = StateEngine.from_checkpoint(saved_checkpoint[0])
+    engine = StateEngine.from_checkpoint(saved_checkpoint[0], device='cpu')
     signal = physical_windows()
     with pytest.raises(ValueError, match="48000"):
         engine.predict_windows(signal, sample_rate=44100)

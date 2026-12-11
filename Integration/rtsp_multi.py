@@ -136,13 +136,44 @@ def _relay(messages, streams, wait=0.0):
 
 def _signal_group(record, signum):
     process = record.get('process')
-    if process is None:
+    if process is None or process.poll() is not None:
+        return
+    if os.name == 'nt':
+        try:
+            if signum == signal.SIGINT:
+                process.send_signal(getattr(signal, 'CTRL_BREAK_EVENT', signal.SIGTERM))
+            else:
+                process.terminate()
+        except (ProcessLookupError, OSError):
+            pass
         return
     try:
         # Each worker starts its own session. FFmpeg inherits that worker's group.
         os.killpg(process.pid, signum)
     except ProcessLookupError:
         pass
+
+
+def _force_stop(record):
+    """Stop a worker and its descendants on both POSIX and Windows."""
+    process = record.get('process')
+    if process is None or process.poll() is not None:
+        return
+    if os.name == 'nt':
+        try:
+            subprocess.run(
+                ['taskkill', '/PID', str(process.pid), '/T', '/F'],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        return
+    _signal_group(record, signal.SIGKILL)
 
 
 def _running(records):
@@ -166,7 +197,7 @@ def _stop_workers(records, messages, streams):
         _wait_until(records, messages, streams, TERMINATE_GRACE_SECONDS)
     # Also remove descendants of a worker that exited before its FFmpeg did.
     for record in records:
-        _signal_group(record, signal.SIGKILL)
+        _force_stop(record)
     for record in records:
         if record.get('process') is not None:
             record['process'].wait()
@@ -257,7 +288,7 @@ def main(argv=None):
         else:
             # A crashed worker can leave FFmpeg behind even after its own exit.
             for record in records:
-                _signal_group(record, signal.SIGKILL)
+                _force_stop(record)
         for record in records:
             if record['thread'] is not None:
                 record['thread'].join(timeout=2.0)

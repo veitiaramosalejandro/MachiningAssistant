@@ -14,18 +14,36 @@ from model import ModelConfig, VAE
 class StateClassifier(nn.Module):
     """Classify posterior means and optionally reconstruct the input window."""
 
-    def __init__(self, config: ModelConfig, num_classes: int = 3, *, context_dim: int = 0):
+    def __init__(
+        self,
+        config: ModelConfig,
+        num_classes: int = 3,
+        *,
+        context_dim: int = 0,
+        context_embedding_dim: int = 0,
+    ):
         super().__init__()
         if not isinstance(num_classes, int) or isinstance(num_classes, bool) or num_classes < 2:
             raise ValueError("num_classes must be an integer of at least two")
         self.config = config
         self.num_classes = num_classes
+        if not isinstance(context_dim, int) or isinstance(context_dim, bool) or context_dim < 0:
+            raise ValueError("context_dim must be a nonnegative integer")
+        if not isinstance(context_embedding_dim, int) or isinstance(context_embedding_dim, bool) or context_embedding_dim < 0:
+            raise ValueError("context_embedding_dim must be a nonnegative integer")
+        if context_embedding_dim and not context_dim:
+            raise ValueError("context_embedding_dim requires context_dim")
         self.context_dim = context_dim
+        self.context_embedding_dim = context_embedding_dim
         self.vae = VAE(config)
         self.head = nn.Sequential(
-            nn.Linear(config.latent_dim + context_dim, 32),
+            nn.Linear(config.latent_dim + (context_embedding_dim or context_dim), 32),
             nn.GELU(),
             nn.Linear(32, num_classes),
+        )
+        self.context_encoder = (
+            nn.Linear(context_dim, context_embedding_dim)
+            if context_embedding_dim else None
         )
 
     @property
@@ -44,9 +62,19 @@ class StateClassifier(nn.Module):
             output = {"mu": mu, "logvar": logvar, "z": mu}
         features = output["mu"]
         if self.context_dim:
-            if context is None or tuple(context.shape) != (x.shape[0], self.context_dim):
-                raise ValueError(f"Expected one {self.context_dim}-value context vector per waveform")
-            features = torch.cat((features, context), dim=-1)
+            if context is None:
+                raise ValueError("context is required")
+            if tuple(context.shape) != (x.shape[0], self.context_dim):
+                raise ValueError(f"Expected context shape ({x.shape[0]}, {self.context_dim})")
+            if context.dtype != torch.float32:
+                raise TypeError("context must be a float32 tensor")
+            if not torch.isfinite(context).all():
+                raise ValueError("context must contain only finite values")
+            context_embedding = (
+                self.context_encoder(context) if self.context_encoder is not None else context
+            )
+            features = torch.cat((features, context_embedding), dim=-1)
+            output["context_embedding"] = context_embedding
         elif context is not None:
             raise ValueError("This classifier was built for waveform input only")
         head = self.quality_head if quality_head is None else quality_head
