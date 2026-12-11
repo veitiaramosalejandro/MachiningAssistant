@@ -1,7 +1,11 @@
 import json
 
 from Integration.socket_training_bridge import WINDOW_BYTES, SocketTrainingBridge
-from Integration.socket_training_coordinator import SocketSessionExporter, TrainingCoordinator
+from Integration.socket_training_coordinator import (
+    SocketSessionExporter,
+    TrainingCoordinator,
+    _canonical_context,
+)
 
 
 SESSION_ID = "68cdc893-6213-49bd-b15a-8dfb5961437e"
@@ -140,6 +144,76 @@ def test_exporter_does_not_replace_machining_with_same_position_idle(tmp_path):
         (tmp_path / "raw" / SESSION_ID / "events.json").read_text(encoding="utf-8")
     )
     assert events["annotations"][0]["machine_state"] == "machining"
+
+
+def test_exporter_maps_machining_context_dto_fields_without_deriving_values(tmp_path):
+    bridge = SocketTrainingBridge(tmp_path / "sessions", lambda _message: None)
+    bridge.on_start(_start(1))
+    bridge.on_data({
+        "sessionId": SESSION_ID,
+        "sequence": 1,
+        "kind": "context",
+        "data": {
+            "schemaVersion": 6,
+            "contextId": "context-1",
+            "machineId": "machine-1",
+            "driverSessionId": "driver-1",
+            "sequence": 1,
+            "occurredAtUtc": "2026-12-10T10:12:43Z",
+            "partMaterial": 30,
+            "partMaterialDesignation": "EN AW-6082",
+            "operation": "Finishing",
+            "strategy": 3,
+            "toolType": 1,
+            "toolTypeDesignation": "End mill",
+            "toolMaterial": 20,
+            "toolMaterialDesignation": "Cemented carbide",
+            "toolDiameterMm": 16,
+            "toolTeethCount": 3,
+            "programmedSpindleRpm": 2000,
+            "spindleOverridePercent": 100,
+            "adjustedSpindleRpm": 1998,
+            "programmedFeedMmPerMin": 1100,
+            "feedOverridePercent": 100,
+            "adjustedFeedMmPerMin": 1098,
+            "actualSpindleRpm": 1998,
+            "actualFeedMmPerMin": 1098,
+            "machineState": 2,
+            "machineActivity": 3,
+            "qualityClassification": 4,
+        },
+        "positionSeconds": 0,
+        "aiMode": 1,
+    })
+    bridge.on_audio({"sessionId": SESSION_ID, "pcm16le": b"\x00" * WINDOW_BYTES})
+
+    SocketSessionExporter().export(
+        tmp_path / "sessions" / SESSION_ID,
+        tmp_path / "raw",
+    )
+    contexts = json.loads(
+        (tmp_path / "raw" / SESSION_ID / "contexts.json").read_text(encoding="utf-8")
+    )
+    context = contexts["contexts"][0]["context"]
+    assert context["Strategy"] == "Finishing"
+    assert context["PartMaterial"] == "EN AW-6082"
+    assert context["Tool"]["Material"] == "Cemented carbide"
+    assert context["Parameters"]["SpindleSpeed"]["AdjustedRpm"] == 1998
+    assert context["Parameters"]["FeedRate"]["AdjustedMmPerMin"] == 1098
+
+
+def test_canonical_context_maps_numeric_material_enums_when_designation_is_missing():
+    context = _canonical_context({
+        "partMaterial": 30,
+        "toolMaterial": 20,
+        "toolType": 1,
+        "strategy": 3,
+    })
+
+    assert context["PartMaterial"] == "Aluminium"
+    assert context["Tool"]["Material"] == "CementedCarbide"
+    assert context["Tool"]["Type"] == "EndMill"
+    assert context["Strategy"] == "Finishing"
 
 
 def test_stop_enqueues_export_even_when_automatic_training_is_disabled(tmp_path):

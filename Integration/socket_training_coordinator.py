@@ -37,6 +37,34 @@ FRAME_BYTES = CHANNELS * SAMPLE_WIDTH
 SPLIT_FIELDS = ("recording_id", "source_recording_id", "split")
 VALID_SPLITS = {"train", "val", "test", "exclude"}
 
+_STRATEGY_NAMES = {
+    0: "Unknown", 1: "Roughing", 2: "SemiFinishing", 3: "Finishing",
+    4: "RestMachining", 5: "HighFeedMilling", 6: "CopyMilling", 20: "RasterAreaClearance",
+    21: "OffsetAreaClearance", 22: "Vortex", 23: "IMachining", 30: "FaceMilling",
+    31: "PocketMilling", 32: "ProfileMilling", 33: "SlotMilling", 34: "ChamferMachining",
+    35: "Pattern", 40: "Raster", 41: "Offset", 42: "RasterFlat", 43: "OffsetFlat",
+    44: "ConstantZ", 45: "HybridFinishing", 46: "ConstantStepover", 47: "Radial",
+    48: "Spiral", 49: "HelicalFinishing", 50: "Morphed", 51: "PencilCorner",
+    52: "ParallelPencil", 53: "CornerRestFinishing", 60: "SinglePeck", 61: "DeepDrill",
+    62: "BreakChip", 63: "Profile", 64: "Helical", 65: "Boring", 66: "Reaming",
+    67: "RigidTapping", 68: "ThreadMilling", 99: "Other",
+}
+_WORKPIECE_MATERIAL_NAMES = {
+    0: "Unknown", 1: "Steel", 2: "CarbonSteel", 3: "AlloySteel", 4: "ToolSteel",
+    5: "StainlessSteel", 20: "CastIron", 30: "Aluminium", 31: "Copper", 32: "Brass",
+    33: "Bronze", 50: "Graphite", 51: "Plastic", 99: "Other",
+}
+_TOOL_TYPE_NAMES = {
+    0: "Unknown", 1: "EndMill", 2: "FaceMill", 3: "BallNoseEndMill", 4: "Drill",
+    5: "Reamer", 6: "Tap", 7: "ThreadMill", 8: "BoringTool", 9: "TurningTool",
+    10: "GroovingTool", 11: "PartingTool", 12: "ThreadingTool", 13: "ChamferMill",
+    14: "Countersink", 15: "Saw", 16: "GrindingWheel", 99: "Other",
+}
+_TOOL_MATERIAL_NAMES = {
+    0: "Unknown", 1: "HighSpeedSteel", 2: "CobaltHighSpeedSteel", 20: "CementedCarbide",
+    30: "CubicBoronNitride", 31: "PolycrystallineDiamond", 99: "Other",
+}
+
 
 def _finite_position(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -52,6 +80,12 @@ def _value(mapping: object, *names: str) -> Any:
         if name in mapping and mapping[name] is not None:
             return mapping[name]
     return None
+
+
+def _enum_or_value(value: Any, names: dict[int, str]) -> Any:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return names.get(value, value)
+    return value
 
 
 def _canonical_context(raw: object) -> dict[str, Any]:
@@ -76,10 +110,15 @@ def _canonical_context(raw: object) -> dict[str, Any]:
     }.items():
         value = _value(raw, *names)
         if value is not None:
+            if target == "Strategy":
+                value = _enum_or_value(value, _STRATEGY_NAMES)
+            elif target == "PartMaterial":
+                value = _enum_or_value(value, _WORKPIECE_MATERIAL_NAMES)
             result[target] = value
     normalized_tool: dict[str, Any] = {}
     for target, names in {
         "Type": ("toolTypeDesignation", "toolType", "Type"),
+        "Material": ("toolMaterialDesignation", "toolMaterial", "Material"),
         "DiameterMm": ("toolDiameterMm", "diameterMm", "DiameterMm"),
         "Flutes": ("toolTeethCount", "flutes", "Flutes"),
     }.items():
@@ -87,6 +126,10 @@ def _canonical_context(raw: object) -> dict[str, Any]:
         if value is None:
             value = _value(raw, *names)
         if value is not None:
+            if target == "Type":
+                value = _enum_or_value(value, _TOOL_TYPE_NAMES)
+            elif target == "Material":
+                value = _enum_or_value(value, _TOOL_MATERIAL_NAMES)
             normalized_tool[target] = value
     if normalized_tool:
         result["Tool"] = normalized_tool
@@ -94,25 +137,20 @@ def _canonical_context(raw: object) -> dict[str, Any]:
     for target, source in (("SpindleSpeed", spindle), ("FeedRate", feed)):
         values: dict[str, Any] = {}
         names = (
-            ("ProgrammedRpm", ("programmedRpm", "ProgrammedRpm")),
-            ("AdjustmentPercent", ("adjustmentPercent", "AdjustmentPercent")),
+            ("ProgrammedRpm", ("programmedRpm", "programmedSpindleRpm", "ProgrammedRpm")),
+            ("AdjustmentPercent", ("adjustmentPercent", "spindleOverridePercent", "AdjustmentPercent")),
+            ("AdjustedRpm", ("adjustedRpm", "adjustedSpindleRpm", "AdjustedRpm")),
         ) if target == "SpindleSpeed" else (
-            ("ProgrammedMmPerMin", ("programmedMmPerMin", "ProgrammedMmPerMin")),
-            ("AdjustmentPercent", ("adjustmentPercent", "AdjustmentPercent")),
+            ("ProgrammedMmPerMin", ("programmedMmPerMin", "programmedFeedMmPerMin", "ProgrammedMmPerMin")),
+            ("AdjustmentPercent", ("adjustmentPercent", "feedOverridePercent", "AdjustmentPercent")),
+            ("AdjustedMmPerMin", ("adjustedMmPerMin", "adjustedFeedMmPerMin", "AdjustedMmPerMin")),
         )
         for field, aliases in names:
             value = _value(source, *aliases)
             if value is None:
-                value = _value(raw, field[0].lower() + field[1:], field)
+                value = _value(raw, *aliases, field)
             if value is not None:
                 values[field] = value
-        # Adjusted values are used by the socket RTSP contract but are not
-        # required by the offline context encoder. Preserve them only when
-        # the producer actually supplied them.
-        adjusted_name = "AdjustedRpm" if target == "SpindleSpeed" else "AdjustedMmPerMin"
-        value = _value(source, adjusted_name, adjusted_name[0].lower() + adjusted_name[1:])
-        if value is not None:
-            values[adjusted_name] = value
         if values:
             normalized_parameters[target] = values
     if normalized_parameters:

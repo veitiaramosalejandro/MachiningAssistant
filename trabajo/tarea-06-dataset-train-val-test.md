@@ -3,19 +3,23 @@
 ## Estado
 
 Completada y validada. El dataset está listo para un entrenamiento controlado
-audio-only.
+con audio estéreo y contexto CNC sincronizado.
 
 ## Cambios realizados
 
 - Se actualizó `runs/rtsp/training_data/source_splits.csv` para asignar
   sesiones completas a `train`, `val` y `test`.
 - No se dividieron ventanas de una misma sesión entre conjuntos.
-- Se construyó `runs/rtsp/training_data/segments_5s` a partir de las 11
-  grabaciones exportadas.
+- Se construyeron `segments_5s_v3` y `segments_5s_v4` a partir de las 11
+  grabaciones exportadas. La versión v4 es la utilizada en el entrenamiento
+  controlado y conserva las versiones anteriores.
 - Se mantuvieron las etiquetas de calidad registradas; no se generaron ni
   modificaron etiquetas.
-- El primer dataset se dejó en modo audio-only porque los contextos actuales
-  no contienen todavía los campos CNC necesarios para entrenar con contexto.
+- Se añadió compatibilidad del exportador con el `MachiningContextDto`
+  actualizado: nombres camelCase, enums numéricos y campos programados,
+  ajustados y reales de spindle/feed.
+- Los campos `adjustedSpindleRpm` y `adjustedFeedMmPerMin` se conservan cuando
+  llegan en el DTO, pero no se calculan si faltan.
 
 ## Distribución creada
 
@@ -81,16 +85,29 @@ val = 22
 test = 33
 ```
 
-Los campos `AdjustedRpm` y `AdjustedMmPerMin` continúan fuera del contexto
-disponible, por lo que la primera ejecución debe mantenerse en modo audio-only.
+El contexto histórico exportado no contiene todavía valores
+`adjustedSpindleRpm`/`adjustedFeedMmPerMin`; por tanto, esos valores no se han
+inventado. El encoder sí utiliza los campos disponibles (ajuste de feed y
+spindle, diámetro y dientes de herramienta, operación, material, estrategia y
+tipo de herramienta), generando un vector de `28` características por ventana.
+
+El preflight multimodal confirmó:
+
+```text
+train_rows = 181
+context_nonempty = 181
+context_dim = 28
+```
 
 ## Validación final
 
-- Pruebas del coordinador y bridge: `14 passed`.
-- Suite raíz después del cambio: `506 passed, 1 skipped`.
-- Dataset verificado: `runs/rtsp/training_data/segments_5s_v3`.
+- Pruebas del coordinador, bridge y encoder: `19 passed`.
+- Suite raíz después del cambio: `507 passed, 1 skipped`.
+- Dataset utilizado: `runs/rtsp/training_data/segments_5s_v4`.
 
 ## Siguiente tarea
 
-Ejecutar un entrenamiento controlado audio-only, guardar métricas y revisar la
-matriz de confusión. No se debe promocionar el checkpoint automáticamente.
+La tarea siguiente, documentada en `tarea-07-entrenamiento-controlado-contexto.md`,
+es ejecutar un entrenamiento controlado con contexto, guardar métricas y
+revisar la matriz de confusión. No se debe promocionar el checkpoint
+automáticamente.
