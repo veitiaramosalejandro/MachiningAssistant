@@ -137,22 +137,28 @@ def _stream_context_from_socket_context(raw: object, *, session_id: str, sequenc
                 return None
             return value.get(name, value.get(name[:1].lower() + name[1:]))
 
+        def observed(value: object, name: str, flat_name: str) -> Any:
+            nested = member(value, name)
+            return nested if nested is not None else field(flat_name)
+
         source_tool = raw.get("Tool", raw.get("tool"))
         source_parameters = raw.get("Parameters", raw.get("parameters"))
         source_spindle = member(source_parameters, "SpindleSpeed")
         source_feed = member(source_parameters, "FeedRate")
         normalized = dict(raw)
-        normalized["Tool"] = {"DiameterMm": member(source_tool, "DiameterMm")}
+        normalized["Tool"] = {
+            "DiameterMm": observed(source_tool, "DiameterMm", "ToolDiameterMm"),
+        }
         normalized["Parameters"] = {
             "SpindleSpeed": {
-                "ProgrammedRpm": member(source_spindle, "ProgrammedRpm"),
-                "AdjustmentPercent": member(source_spindle, "AdjustmentPercent"),
-                "AdjustedRpm": member(source_spindle, "AdjustedRpm"),
+                "ProgrammedRpm": observed(source_spindle, "ProgrammedRpm", "ProgrammedSpindleRpm"),
+                "AdjustmentPercent": observed(source_spindle, "AdjustmentPercent", "SpindleOverridePercent"),
+                "AdjustedRpm": observed(source_spindle, "AdjustedRpm", "AdjustedSpindleRpm"),
             },
             "FeedRate": {
-                "ProgrammedMmPerMin": member(source_feed, "ProgrammedMmPerMin"),
-                "AdjustmentPercent": member(source_feed, "AdjustmentPercent"),
-                "AdjustedMmPerMin": member(source_feed, "AdjustedMmPerMin"),
+                "ProgrammedMmPerMin": observed(source_feed, "ProgrammedMmPerMin", "ProgrammedFeedMmPerMin"),
+                "AdjustmentPercent": observed(source_feed, "AdjustmentPercent", "FeedOverridePercent"),
+                "AdjustedMmPerMin": observed(source_feed, "AdjustedMmPerMin", "AdjustedFeedMmPerMin"),
             },
         }
         return {
@@ -209,55 +215,22 @@ def _stream_context_from_socket_context(raw: object, *, session_id: str, sequenc
 
 
 def _model_context_from_socket_context(raw: object) -> dict[str, Any]:
-    """Keep the observed CNC context in the shape used by the CNN encoder.
+    """Normalize the complete ``kind=context`` payload for the CNN encoder.
 
-    This is a key-name adapter only. It never supplies defaults or converts
-    quality annotations into model features. Missing values remain missing and
-    are handled by the checkpoint's saved context encoder.
+    MachiningMonitor sends a flat camelCase ``data`` object.  The dataset and
+    context encoder use the canonical ``Tool``/``Parameters`` shape, so use the
+    same adapter as the stopped-session exporter.  The adapter preserves only
+    observed values and removes ``qualityClassification`` from model features:
+    it is the supervised target in ``aiMode=1``, not an input feature.
     """
     if not isinstance(raw, dict):
         raise ValueError("socket Context must be an object")
+    # Keep one normalization implementation for live inference and the
+    # post-stop training exporter.  The import is local because the exporter
+    # imports this bridge for the quality-label helper.
+    from Integration.socket_training_coordinator import _canonical_context
 
-    def value(mapping: object, name: str) -> Any:
-        if not isinstance(mapping, dict):
-            return None
-        return mapping.get(name, mapping.get(name[:1].lower() + name[1:]))
-
-    result: dict[str, Any] = {}
-    for name in ("Machine", "Operator", "Work", "Part", "PartMaterial", "Operation", "Notes", "Strategy"):
-        item = value(raw, name)
-        if item is not None:
-            result[name] = item
-
-    source_tool = value(raw, "Tool")
-    if isinstance(source_tool, dict):
-        tool = {}
-        for name in ("Tool", "Type", "Material", "HeightMm", "DiameterMm", "CornerRadiusMm", "Flutes",
-                     "RemainingUsePercent", "UsageTimeAtProgramStartMinutes"):
-            item = value(source_tool, name)
-            if item is not None:
-                tool[name] = item
-        if tool:
-            result["Tool"] = tool
-
-    source_parameters = value(raw, "Parameters")
-    if isinstance(source_parameters, dict):
-        parameters: dict[str, Any] = {}
-        for group, names in (
-            ("SpindleSpeed", ("ProgrammedRpm", "AdjustmentPercent", "AdjustedRpm")),
-            ("FeedRate", ("ProgrammedMmPerMin", "AdjustmentPercent", "AdjustedMmPerMin")),
-        ):
-            source_group = value(source_parameters, group)
-            if isinstance(source_group, dict):
-                normalized = {
-                    name: item for name in names
-                    if (item := value(source_group, name)) is not None
-                }
-                if normalized:
-                    parameters[group] = normalized
-        if parameters:
-            result["Parameters"] = parameters
-    return result
+    return _canonical_context(raw)
 
 
 class SocketTrainingBridge:

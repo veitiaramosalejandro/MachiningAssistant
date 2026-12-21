@@ -172,11 +172,22 @@ def test_current_direct_camel_case_context_is_prepared_for_rtsp_training(tmp_pat
             "machineId": "m1",
             "driverSessionId": "d1",
             "occurredAtUtc": "2026-12-03T10:00:00Z",
-            "tool": {"diameterMm": 12.5},
+            "operation": "Fresagem simulada - SemiFinishing",
+            "strategy": 2,
+            "partMaterial": 1,
+            "partMaterialDesignation": "C45",
+            "tool": "T07",
+            "toolType": 11,
+            "toolTypeDesignation": "Ferramenta de corte de aresta única",
+            "toolMaterial": 1,
+            "toolMaterialDesignation": "Aço rápido (HSS)",
+            "toolDiameterMm": 12.5,
+            "toolTeethCount": 1,
             "parameters": {
                 "spindleSpeed": {"programmedRpm": 1200, "adjustmentPercent": 100, "adjustedRpm": 1200},
                 "feedRate": {"programmedMmPerMin": 300, "adjustmentPercent": 95, "adjustedMmPerMin": 285},
             },
+            "qualityClassification": 5,
         },
         "positionSeconds": 0,
         "aiMode": 2,
@@ -184,6 +195,14 @@ def test_current_direct_camel_case_context_is_prepared_for_rtsp_training(tmp_pat
 
     context = json.loads((tmp_path / session_id / "contexts.jsonl").read_text(encoding="utf-8"))
     assert build_stream_feature_vector(context).tolist() == pytest.approx([1200, 100, 1200, 300, 95, 285, 12.5])
+    model_context = bridge._sessions[session_id]["_model_contexts"][0]["context"]
+    assert model_context["Operation"] == "Fresagem simulada - SemiFinishing"
+    assert model_context["PartMaterial"] == "C45"
+    assert model_context["Tool"]["DiameterMm"] == 12.5
+    assert model_context["Tool"]["Flutes"] == 1
+    assert model_context["Parameters"]["SpindleSpeed"]["AdjustmentPercent"] == 100
+    assert model_context["Parameters"]["FeedRate"]["AdjustmentPercent"] == 95
+    assert "qualityClassification" not in model_context
 
 
 def test_initial_context_persistence_is_idempotent_and_rejects_conflicts(tmp_path):
