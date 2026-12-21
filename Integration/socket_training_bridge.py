@@ -24,6 +24,7 @@ import numpy as np
 from Dataset.Preprocessing.quality_context import ContextTimeline
 from classification_streaming import StreamingClassifier
 from Integration.rtsp_cnc_metadata import STREAM_FEATURE_NAMES, build_stream_feature_vector
+from Integration.socket_inference_coordinator import InferenceCoordinator
 
 
 SAMPLE_RATE_HZ = 44100
@@ -274,6 +275,7 @@ class SocketTrainingBridge:
         predictor: Any | None = None,
         result_callback: Callable[[dict[str, Any]], None] | None = None,
         training_coordinator: Any | None = None,
+        inference_coordinator: InferenceCoordinator | None = None,
         minimum_labeled_windows: int = MINIMUM_LABELED_WINDOWS,
     ) -> None:
         if predictor is not None and (model is not None or checkpoint is not None):
@@ -288,6 +290,10 @@ class SocketTrainingBridge:
         self.device = device
         self.result_callback = result_callback
         self.training_coordinator = training_coordinator
+        self.inference_coordinator = inference_coordinator or InferenceCoordinator(
+            self._process_inference_chunk,
+            logger=logger,
+        )
         if minimum_labeled_windows < 1:
             raise ValueError("minimum_labeled_windows must be positive")
         self.minimum_labeled_windows = minimum_labeled_windows
@@ -320,8 +326,9 @@ class SocketTrainingBridge:
         return StreamingClassifier(self.predictor, context_provider=context_provider)
 
     def _model_context_for_window(self, session_id: str, start: float, end: float) -> dict[str, Any]:
-        job = self._sessions.get(session_id)
-        entries = [] if job is None else list(job.get("_model_contexts", []))
+        with self._lock:
+            job = self._sessions.get(session_id)
+            entries = [] if job is None else list(job.get("_model_contexts", []))
         if not entries:
             return {}
         entries.sort(key=lambda item: item["position_seconds"])
@@ -332,8 +339,9 @@ class SocketTrainingBridge:
         return timeline.for_prediction_window(start, end)
 
     def _stream_context_for_window(self, session_id: str, start: float, end: float) -> dict[str, Any] | None:
-        job = self._sessions.get(session_id)
-        entries = [] if job is None else list(job.get("_stream_contexts", []))
+        with self._lock:
+            job = self._sessions.get(session_id)
+            entries = [] if job is None else list(job.get("_stream_contexts", []))
         preceding = [item for item in entries if item["position_seconds"] <= start]
         if preceding:
             return max(preceding, key=lambda item: item["position_seconds"])["context"]
@@ -494,6 +502,10 @@ class SocketTrainingBridge:
                 "predictions": 0,
                 "last_prediction": None,
                 "model_error": None,
+                "response_state": "not_started" if int(payload.get("aiMode", 0)) == 2 else "not_applicable",
+                "response_chunks_enqueued": 0,
+                "response_chunks_processed": 0,
+                "response_queue_depth": 0,
                 "pending_audio": bytearray(),
                 "_model_contexts": [],
                 "_stream_contexts": [],
@@ -523,6 +535,9 @@ class SocketTrainingBridge:
             )
             self._sessions[session_id] = job
             self._initial_context_payloads[session_id] = {}
+            if int(job["ai_mode"]) == 2 and job.get("_model_streamer") is not None:
+                self.inference_coordinator.register(session_id)
+                job["response_state"] = "ready"
             self._write_status(job)
         return "accepted"
 
@@ -593,6 +608,10 @@ class SocketTrainingBridge:
             "_model_contexts": [],
             "_stream_contexts": [],
             "_model_streamer": None,
+            "response_state": "not_started" if int(payload.get("aiMode", job.get("ai_mode", 0))) == 2 else "not_applicable",
+            "response_chunks_enqueued": 0,
+            "response_chunks_processed": 0,
+            "response_queue_depth": 0,
         })
         job.pop("stopped_at", None)
         job["_model_streamer"] = (
@@ -600,6 +619,9 @@ class SocketTrainingBridge:
             if int(job["ai_mode"]) == 2
             else None
         )
+        if int(job["ai_mode"]) == 2 and job.get("_model_streamer") is not None:
+            self.inference_coordinator.register(session_id)
+            job["response_state"] = "ready"
         return job
 
     @staticmethod
@@ -731,6 +753,78 @@ class SocketTrainingBridge:
             self._write_status(job)
         return "dataAccepted"
 
+    def _process_inference_chunk(self, session_id: str, pcm: bytes) -> None:
+        """Run one queued audio chunk outside the socket reception path."""
+        with self._lock:
+            job = self._sessions.get(session_id)
+            if job is None:
+                return
+            model_streamer = job.get("_model_streamer")
+            if model_streamer is None or int(job.get("ai_mode", 0)) != 2:
+                return
+
+        try:
+            values = np.frombuffer(pcm, dtype="<i2")
+            if values.size % CHANNELS:
+                raise ValueError("socket audio chunk is not an integral number of stereo frames")
+            model_results = model_streamer.push(
+                values.reshape(-1, CHANNELS), sample_rate=SAMPLE_RATE_HZ
+            )
+            with self._lock:
+                job = self._sessions.get(session_id)
+                if job is None:
+                    return
+                job["response_chunks_processed"] = int(job.get("response_chunks_processed", 0)) + 1
+                job["response_queue_depth"] = self.inference_coordinator.queue_depth(session_id)
+                job["response_state"] = "running"
+                self._write_status(job)
+            for result in model_results:
+                prediction = {
+                    **result,
+                    "session_id": session_id,
+                    "input_mode": "machining_monitor_socket",
+                    "model_id": self.model_id,
+                    "model_family": getattr(self.predictor, "model_family", "CNN1D-VAE"),
+                    "checkpoint_file": str(self.checkpoint),
+                    "context_alignment": (
+                        "source_position_seconds_best_effort"
+                        if getattr(self.predictor, "context_schema", None)
+                        else "not_used_by_checkpoint"
+                    ),
+                }
+                with self._lock:
+                    job = self._sessions.get(session_id)
+                    if job is None:
+                        return
+                    _json_line(Path(job["output"]), prediction)
+                    job["predictions"] = int(job.get("predictions", 0)) + 1
+                    job["last_prediction"] = prediction
+                    job["response_queue_depth"] = self.inference_coordinator.queue_depth(session_id)
+                    job["response_state"] = "running"
+                    self._write_status(job)
+                if self.result_callback is not None:
+                    self.result_callback({
+                        "sessionId": session_id,
+                        "state": "result",
+                        "startSeconds": prediction.get("start_s"),
+                        "endSeconds": prediction.get("end_s"),
+                        "predictedClassIndex": prediction.get("predicted_class_index"),
+                        "predictedLabel": prediction.get("predicted_label"),
+                        "confidence": prediction.get("confidence"),
+                        "classProbabilities": prediction.get("class_probabilities", {}),
+                        "modelId": prediction.get("model_id"),
+                        "modelFamily": prediction.get("model_family"),
+                        "contextAlignment": prediction.get("context_alignment"),
+                    })
+        except Exception as exc:
+            with self._lock:
+                job = self._sessions.get(session_id)
+                if job is not None:
+                    job["model_error"] = type(exc).__name__
+                    job["response_state"] = "failed"
+                    self._write_status(job)
+            self.logger(f"Socket model inference failed for session {session_id}: {type(exc).__name__}")
+
     def on_audio(self, chunk: dict[str, Any]) -> None:
         session_id = str(chunk["sessionId"])
         pcm = chunk.get("pcm16le")
@@ -746,49 +840,10 @@ class SocketTrainingBridge:
             pending.extend(bytes(pcm))
             job["audio_chunks"] = int(job["audio_chunks"]) + 1
             job["audio_bytes_received"] = int(job["audio_bytes_received"]) + len(pcm)
-            model_streamer = job.get("_model_streamer")
-            if model_streamer is not None:
-                try:
-                    values = np.frombuffer(bytes(pcm), dtype="<i2")
-                    if values.size % CHANNELS:
-                        raise ValueError("socket audio chunk is not an integral number of stereo frames")
-                    model_results = model_streamer.push(
-                        values.reshape(-1, CHANNELS), sample_rate=SAMPLE_RATE_HZ
-                    )
-                    for result in model_results:
-                        prediction = {
-                            **result,
-                            "session_id": session_id,
-                            "input_mode": "machining_monitor_socket",
-                            "model_id": self.model_id,
-                            "model_family": getattr(self.predictor, "model_family", "CNN1D-VAE"),
-                            "checkpoint_file": str(self.checkpoint),
-                            "context_alignment": (
-                                "source_position_seconds_best_effort"
-                                if getattr(self.predictor, "context_schema", None)
-                                else "not_used_by_checkpoint"
-                            ),
-                        }
-                        _json_line(Path(job["output"]), prediction)
-                        job["predictions"] = int(job.get("predictions", 0)) + 1
-                        job["last_prediction"] = prediction
-                        if int(job.get("ai_mode", 0)) == 2 and self.result_callback is not None:
-                            self.result_callback({
-                                "sessionId": session_id,
-                                "state": "result",
-                                "startSeconds": prediction.get("start_s"),
-                                "endSeconds": prediction.get("end_s"),
-                                "predictedClassIndex": prediction.get("predicted_class_index"),
-                                "predictedLabel": prediction.get("predicted_label"),
-                                "confidence": prediction.get("confidence"),
-                                "classProbabilities": prediction.get("class_probabilities", {}),
-                                "modelId": prediction.get("model_id"),
-                                "modelFamily": prediction.get("model_family"),
-                                "contextAlignment": prediction.get("context_alignment"),
-                            })
-                except Exception as exc:
-                    job["model_error"] = type(exc).__name__
-                    self.logger(f"Socket model inference failed for session {session_id}: {type(exc).__name__}")
+            if int(job.get("ai_mode", 0)) == 2 and job.get("_model_streamer") is not None:
+                if self.inference_coordinator.enqueue(session_id, bytes(pcm)):
+                    job["response_chunks_enqueued"] = int(job.get("response_chunks_enqueued", 0)) + 1
+                    job["response_queue_depth"] = self.inference_coordinator.queue_depth(session_id)
             while len(pending) >= WINDOW_BYTES:
                 payload = bytes(pending[:WINDOW_BYTES])
                 del pending[:WINDOW_BYTES]
@@ -874,6 +929,7 @@ class SocketTrainingBridge:
                 learning = int(job.get("ai_mode", 0)) == 1
                 self._write_status(job)
             self._initial_context_payloads.pop(session_id, None)
+        self.inference_coordinator.close_session(session_id)
         if learning and session_dir is not None and self.training_coordinator is not None:
             training_response = self.training_coordinator.enqueue(session_id, session_dir, 1)
             with self._lock:
@@ -888,6 +944,14 @@ class SocketTrainingBridge:
                 **{key: value for key, value in training_response.items() if key != "state"},
             }
         return "stopped"
+
+    def wait_for_response_idle(self, session_id: str) -> None:
+        """Wait until queued aiMode=2 audio has been processed (tests/shutdown)."""
+        self.inference_coordinator.wait_for_idle(session_id)
+
+    def close(self, *, wait: bool = False) -> None:
+        """Close the response worker owned by this bridge."""
+        self.inference_coordinator.close(wait=wait)
 
     def update_training_status(self, session_id: str, values: dict[str, Any]) -> None:
         """Publish coordinator state in the session metadata atomically."""

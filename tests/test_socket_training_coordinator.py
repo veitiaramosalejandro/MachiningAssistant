@@ -1,4 +1,6 @@
 import json
+import threading
+import time
 
 from Integration.socket_training_bridge import WINDOW_BYTES, SocketTrainingBridge
 from Integration.socket_training_coordinator import (
@@ -59,10 +61,50 @@ def test_ai_mode_two_publishes_result_callback(tmp_path):
     bridge = SocketTrainingBridge(tmp_path, lambda _message: None, predictor=Predictor(), result_callback=results.append)
     bridge.on_start(_start(2))
     bridge.on_audio({"sessionId": SESSION_ID, "pcm16le": b"\x00" * WINDOW_BYTES})
+    bridge.wait_for_response_idle(SESSION_ID)
 
     assert results[0]["sessionId"] == SESSION_ID
     assert results[0]["predictedLabel"] == "good"
     assert bridge.status(SESSION_ID)["learning_session"] is False
+    bridge.close(wait=True)
+
+
+def test_ai_mode_two_reception_is_not_blocked_by_response_worker(tmp_path):
+    worker_started = threading.Event()
+    release_worker = threading.Event()
+
+    class SlowPredictor:
+        sample_rate = 44100
+        valid_frames = 44100 * 5
+        model_family = "CNN1D-VAE"
+        class_names = ["good"]
+        context_schema = None
+
+        def predict_pcm(self, pcm, *, sample_rate, context=None):
+            worker_started.set()
+            release_worker.wait(timeout=5)
+            return {
+                "predicted_class_index": 0,
+                "predicted_label": "good",
+                "confidence": 0.9,
+                "class_probabilities": {"good": 0.9},
+                "start_s": 0.0,
+                "end_s": 5.0,
+            }
+
+    bridge = SocketTrainingBridge(tmp_path, lambda _message: None, predictor=SlowPredictor())
+    bridge.on_start(_start(2))
+    started_at = time.perf_counter()
+    bridge.on_audio({"sessionId": SESSION_ID, "pcm16le": b"\x00" * WINDOW_BYTES})
+    reception_elapsed = time.perf_counter() - started_at
+
+    try:
+        assert reception_elapsed < 1.0
+        assert worker_started.wait(timeout=1.0)
+    finally:
+        release_worker.set()
+        bridge.wait_for_response_idle(SESSION_ID)
+        bridge.close(wait=True)
 
 
 def test_exporter_creates_recorded_quality_layout_without_inventing_labels(tmp_path):

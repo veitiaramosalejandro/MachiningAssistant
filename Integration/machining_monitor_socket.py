@@ -383,6 +383,8 @@ async def read_message(reader: asyncio.StreamReader) -> dict[str, Any]:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("invalid UTF-8 JSON envelope") from exc
     typed_message = ReceivedSocketMessage.from_mapping(_require_object(message, "message"))
+    if typed_message.payload != {} and typed_message.message_type not in {"analysis.heartbeat"}:
+        print(_redact_for_log(message))
     return {
         "type": typed_message.message_type,
         "requestId": typed_message.request_id,
@@ -545,7 +547,7 @@ class MachiningMonitorSocketServer:
         self,
         *,
         host: str = "0.0.0.0",
-        port: int = 7444,
+        port: int = 17444,
         certificate_file: str | Path,
         private_key_file: str | Path | None = None,
         on_start: MessageHandler | None = None,
@@ -658,6 +660,7 @@ class MachiningMonitorSocketServer:
             return
         response = dict(payload)
         response.setdefault("state", "result")
+        print()
         await self._write_frame(writer, encode_message("analysis.result", uuid4(), response))
 
     async def _write_frame(self, writer: asyncio.StreamWriter, frame: bytes) -> None:
@@ -748,12 +751,12 @@ class MachiningMonitorSocketServer:
             "analysis.stop",
         }:
             return
-        if result != "accepted":
-            self._logger(
-                "Analyzer request "
-                f"type={message_type} requestId={request_id} sessionId={session_id} "
-                f"revisionId={revision_id} result={result} reason={reason}"
-            )
+        #if result != "accepted":
+        #    self._logger(
+        #        "Analyzer request "
+        #        f"type={message_type} requestId={request_id} sessionId={session_id} "
+        #        f"revisionId={revision_id} result={result} reason={reason}"
+        #    )
 
     @staticmethod
     def _safe_protocol_reason(exc: BaseException) -> str:
@@ -956,7 +959,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="0.0.0.0",
         help="Local bind address; 0.0.0.0 accepts connections on localhost and all network interfaces",
     )
-    parser.add_argument("--port", type=int, default=7444, help="TLS socket port")
+    parser.add_argument("--port", type=int, default=17444, help="TLS socket port")
     parser.add_argument("--ffmpeg", default=DEFAULT_FFMPEG, help="FFmpeg executable used for each RTSP session")
     parser.add_argument("--audio-transport", choices=("tcp", "udp"), default="tcp")
     parser.add_argument("--audio-chunk-ms", type=int, default=DEFAULT_AUDIO_CHUNK_MS)
@@ -1062,6 +1065,7 @@ async def _run_server(args: argparse.Namespace) -> None:
         await server.serve_forever()
     finally:
         await server.stop()
+        bridge.close(wait=True)
         coordinator.close(wait=False)
 
 

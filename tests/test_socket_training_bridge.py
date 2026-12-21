@@ -229,6 +229,7 @@ def test_socket_bridge_runs_loaded_classifier_for_each_complete_window(tmp_path)
     })
 
     bridge.on_audio({"sessionId": session_id, "pcm16le": b"\x00" * WINDOW_BYTES})
+    bridge.wait_for_response_idle(session_id)
 
     predictions = (tmp_path / session_id / "live_predictions.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(predictions) == 1
@@ -237,6 +238,7 @@ def test_socket_bridge_runs_loaded_classifier_for_each_complete_window(tmp_path)
     assert row["model_family"] == "CNN1D-VAE"
     assert row["input_mode"] == "machining_monitor_socket"
     assert bridge.status(session_id)["predictions"] == 1
+    bridge.close(wait=True)
 
 
 def test_ai_mode_one_does_not_run_loaded_classifier(tmp_path):
