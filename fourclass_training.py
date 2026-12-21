@@ -27,7 +27,8 @@ from Dataset.Preprocessing.fourclass_data import (
 )
 from Dataset.Preprocessing.active_dataset import resolve_dataset_dir
 from Dataset.Preprocessing.quality_context import (
-    context_for_recording, context_size, encode_context, fit_context_schema,
+    context_for_recording, context_size, context_values, encode_context,
+    fit_context_schema, model_context_features,
 )
 from device_support import resolve_device
 from training_support import (
@@ -42,13 +43,14 @@ DEFAULTS = {'epochs': 20, 'batch_size': 1, 'learning_rate': .0001,
             'reconstruction_weight': .05, 'beta': .001, 'gradient_clip': 5.,
             'threads': 2, 'seed': 42, 'eval_every': 20, 'test_during_training': True,
             'device': 'auto', 'with_context': False, 'quality_target': 'csv',
-            'context_data_dir': str(DEFAULT_CONTEXT_DATA_DIR)}
+            'context_data_dir': str(DEFAULT_CONTEXT_DATA_DIR), 'predict_overrides': False}
 LOCKED_SETTINGS = ('data_dir', 'batch_size', 'learning_rate', 'reconstruction_weight',
                    'beta', 'gradient_clip', 'seed', 'threads', 'with_context',
-                   'quality_target', 'context_data_dir')
+                   'quality_target', 'context_data_dir', 'predict_overrides')
 
 
-def joint_loss(output, labels, signal, valid_frames, reconstruction_weight=.05, beta=.001):
+def joint_loss(output, labels, signal, valid_frames, reconstruction_weight=.05, beta=.001,
+               override_targets=None, override_loss_weight=1.0):
     """Only valid PCM frames contribute to reconstruction MSE; CNN padding does not."""
     ce = F.cross_entropy(output['logits'], labels)
     mse = ce.new_zeros(())
@@ -60,8 +62,20 @@ def joint_loss(output, labels, signal, valid_frames, reconstruction_weight=.05, 
         raise ValueError('Positive reconstruction_weight requires a reconstruction output')
     mu, logvar = output['mu'], output['logvar']
     kl = (-.5*(1 + logvar - mu.square() - logvar.exp()).sum(dim=-1)).mean()
-    return {'loss': ce + reconstruction_weight*mse + beta*kl,
-            'ce_loss': ce, 'reconstruction_loss': mse, 'kl_loss': kl}
+    override_loss = ce.new_zeros(())
+    if 'override_percent' in output:
+        if override_targets is None:
+            raise ValueError('override_targets are required by the multitask model')
+        if tuple(override_targets.shape) != tuple(output['override_percent'].shape):
+            raise ValueError('override_targets must have shape (batch, 2)')
+        if not torch.isfinite(override_targets).all() or not ((override_targets >= 0) & (override_targets <= 150)).all():
+            raise ValueError('override_targets must contain finite percentages in the 0..150 range')
+        override_loss = F.mse_loss(output['override_percent'] / 150., override_targets / 150.)
+    elif override_targets is not None:
+        raise ValueError('override_targets were supplied to a quality-only model')
+    return {'loss': ce + reconstruction_weight*mse + beta*kl + override_loss_weight*override_loss,
+            'ce_loss': ce, 'reconstruction_loss': mse, 'kl_loss': kl,
+            'override_loss': override_loss}
 
 
 def clip_gradients(parameters, max_norm):
@@ -152,18 +166,40 @@ def section_heading(title):
 def evaluate(model, loader, class_names):
     model.eval()
     device = next(model.parameters()).device
-    truths, scores = [], []
+    truths, scores, override_truths, override_predictions = [], [], [], []
+    predict_overrides = bool(getattr(model, 'predict_overrides', False))
     with torch.inference_mode():
-        for signal, labels, *context in loader:
+        for signal, labels, *extras in loader:
             # Classification uses mu; eval mode also disables latent sampling.
-            inputs = {'context': context[0].to(device)} if context else {}
-            logits = model(signal.to(device), reconstruct=False, **inputs)['logits']
+            inputs = {}
+            if getattr(model, 'context_dim', 0):
+                if not extras:
+                    raise ValueError('Context is required by this model')
+                inputs['context'] = extras.pop(0).to(device)
+            targets = extras.pop(0).to(device) if predict_overrides and extras else None
+            output = model(signal.to(device), reconstruct=False, **inputs)
+            logits = output['logits']
             probabilities = logits.softmax(dim=-1)
             if not torch.isfinite(probabilities).all():
                 raise RuntimeError('Non-finite class scores')
             truths.append(labels.cpu().numpy()); scores.append(probabilities.cpu().numpy())
+            if predict_overrides:
+                if targets is None or 'override_percent' not in output:
+                    raise ValueError('Multitask evaluation requires override targets and model outputs')
+                override_truths.append(targets.cpu().numpy())
+                override_predictions.append(output['override_percent'].cpu().numpy())
     truth, probabilities = np.concatenate(truths), np.concatenate(scores)
-    return classification_metrics(truth, probabilities.argmax(axis=1), class_names), truth, probabilities
+    metrics = classification_metrics(truth, probabilities.argmax(axis=1), class_names)
+    if predict_overrides:
+        actual = np.concatenate(override_truths)
+        predicted = np.concatenate(override_predictions)
+        errors = predicted - actual
+        metrics['override_mae'] = float(np.abs(errors).mean())
+        metrics['override_mse'] = float(np.square(errors).mean())
+        metrics['spindle_override_mae'] = float(np.abs(errors[:, 0]).mean())
+        metrics['feed_override_mae'] = float(np.abs(errors[:, 1]).mean())
+        return metrics, truth, probabilities, actual, predicted
+    return metrics, truth, probabilities
 
 
 def data_identity(data_dir, rows, class_names, valid_frames):
@@ -198,6 +234,8 @@ def _parser():
     parser.add_argument('--csv', type=Path, help='One combined samples.csv with a split column for train/val/test')
     parser.add_argument('--with-context', action=argparse.BooleanOptionalAction, default=None,
                         help='Use synchronized audio and CNC context in the quality classification head')
+    parser.add_argument('--predict-overrides', action=argparse.BooleanOptionalAction, default=None,
+                        help='Train spindle/feed override regression heads from recorded context targets')
     parser.add_argument('--context-data-dir', type=Path,
                         help='Root containing recording folders and their contexts.json or metadata.json (default Dataset/Data)')
     parser.add_argument('--quality-target', choices=('csv', 'recorded'),
@@ -243,6 +281,10 @@ def _settings(args, previous):
     settings['data_dir'] = str(Path(settings['data_dir']).expanduser().resolve())
     if settings['csv'] is not None:
         settings['csv'] = str(Path(settings['csv']).expanduser().resolve())
+    if settings['predict_overrides']:
+        # Override targets come from the synchronized CNC context; training
+        # without context would be an invalid model contract.
+        settings['with_context'] = True
     for key in ('epochs', 'batch_size', 'threads', 'eval_every'):
         if settings[key] < 1:
             raise ValueError(f'{key} must be positive')
@@ -273,6 +315,8 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
             raise ValueError('Resume sample rate or valid signal length differs')
     previous = checkpoint['training_state'] if checkpoint is not None else None
     settings = _settings(args, previous)
+    if checkpoint is not None and bool(checkpoint.get('predict_overrides', False)) != bool(settings['predict_overrides']):
+        raise ValueError('Resume predict_overrides setting differs from the checkpoint')
     data_dir = Path(settings['data_dir'])
     if settings['csv'] is not None and not Path(settings['csv']).is_file():
         raise FileNotFoundError(f'Combined CSV file not found: {settings["csv"]}')
@@ -295,7 +339,18 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
                 if not folder.is_dir() or Path(recording).parts != (recording,):
                     raise ValueError(f'No matching recording folder for context: {folder}')
                 timelines[recording] = context_for_recording(folder)
-            row['context'] = timelines[recording].for_window(row['start_seconds'], row['end_seconds_exclusive'])
+            observed_context = timelines[recording].for_window(row['start_seconds'], row['end_seconds_exclusive'])
+            if settings['predict_overrides']:
+                values = context_values(observed_context)
+                targets = (values.get('spindle_adjustment_percent'), values.get('feed_adjustment_percent'))
+                if any(value is None or not np.isfinite(value) or not 0 <= value <= 150 for value in targets):
+                    raise ValueError(
+                        f"{row['sample_id']}: context must contain finite spindle/feed override targets in 0..150"
+                    )
+                row['override_targets'] = [float(targets[0]), float(targets[1])]
+                row['context'] = model_context_features(observed_context)
+            else:
+                row['context'] = observed_context
         train_contexts = [row['context'] for row in rows if row['split'] == 'train']
         if not any(train_contexts):
             raise ValueError('No usable CNC context found in the selected training windows')
@@ -350,7 +405,9 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
     if not recorded_quality:
         metadata['label_mapping_authority'] = 'Current labels.json and split CSV label/label_index; generation-time labels are not training targets'
     context_dim = context_size(context_schema) if context_schema is not None else 0
-    model_input = ('Full raw stereo waveform and synchronized CNC context'
+    model_input = ('Full raw stereo waveform, synchronized CNC context, and two override regression targets'
+                   if settings['predict_overrides'] else
+                   'Full raw stereo waveform and synchronized CNC context'
                    if context_dim else 'Full raw stereo waveform only; no label-generation parameters or metadata features')
     if model_family == 'LSTM-VAE':
         metadata.update(lstm_frame_size=config.frame_size, recurrent_steps=config.recurrent_steps,
@@ -360,16 +417,19 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
     torch.set_num_threads(settings['threads'])
     device = resolve_device(settings['device'])
     random.seed(settings['seed']); np.random.seed(settings['seed']); torch.manual_seed(settings['seed'])
-    model_options = {'context_dim': context_dim} if context_dim else {}
+    model_options = {'context_dim': context_dim, 'predict_overrides': settings['predict_overrides']} if context_dim else {
+        'predict_overrides': settings['predict_overrides']
+    }
     model = StateClassifier(config, num_classes=len(class_names), **model_options).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings['learning_rate'], weight_decay=1e-4)
     generators = {split: torch.Generator().manual_seed(settings['seed']+index) for index, split in enumerate(SPLITS)}
     datasets = {}
     for split, subset in subsets.items():
         vectors = [encode_context(row['context'], context_schema) for row in subset] if context_dim else None
+        targets = [row['override_targets'] for row in subset] if settings['predict_overrides'] else None
         datasets[split] = RawFourClassDataset(data_dir, subset, normalizer, input_length,
                                               valid_frames=valid_frames, class_names=class_names,
-                                              context_vectors=vectors)
+                                              context_vectors=vectors, override_targets=targets)
     loaders = {split: DataLoader(dataset, batch_size=settings['batch_size'], shuffle=(split == 'train'),
                                   generator=generators[split], num_workers=0)
                for split, dataset in datasets.items()}
@@ -394,6 +454,7 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
                  'model_state_dict': clone_model_state(model) if model_state is None else model_state,
                  'checkpoint_epoch': epoch, 'scores_calibrated': False, 'device': str(device),
                  'context_schema': context_schema, 'quality_target': settings['quality_target'],
+                 'predict_overrides': settings['predict_overrides'],
                  'resumed_from': str(resume_path) if resume_path else None, **metadata}
         value['training_state'] = None
         if with_training_state:
@@ -411,6 +472,7 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
                  'padding_frames': input_length-valid_frames, 'sample_rate': SAMPLE_RATE,
                  'class_names': class_names, 'num_classes': len(class_names),
                  'normalizer': normalizer, 'context_schema': context_schema, 'model_input': model_input,
+                 'predict_overrides': settings['predict_overrides'],
                  'model_selection': 'validation sample macro F1 only',
                  'resumed_from': str(resume_path) if resume_path else None, **metadata}, output/'training_config.json')
     atomic_json({str(index): name for index, name in enumerate(class_names)}, output/'labels.json')
@@ -428,6 +490,7 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
                     and value.get('class_names') == class_names and value.get('checkpoint_epoch') == best_epoch
                     and value.get('context_schema') == context_schema
                     and value.get('quality_target', 'csv') == settings['quality_target']
+                    and bool(value.get('predict_overrides', False)) == bool(settings['predict_overrides'])
                     and value.get('normalizer') == normalizer
                     and asdict(ModelConfig(**value['model_config'])) == asdict(config)):
                 inherited = value; break
@@ -456,13 +519,19 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
     try:
         for epoch in range(completed_epoch+1, settings['epochs']+1):
             started = time.perf_counter(); model.train()
-            sums = {'loss': 0., 'ce_loss': 0., 'reconstruction_loss': 0., 'kl_loss': 0.}; count = 0
-            for batch_index, (signal, labels, *context) in enumerate(loaders['train'], start=1):
+            sums = {'loss': 0., 'ce_loss': 0., 'reconstruction_loss': 0., 'kl_loss': 0., 'override_loss': 0.}; count = 0
+            for batch_index, (signal, labels, *extras) in enumerate(loaders['train'], start=1):
                 signal, labels = signal.to(device), labels.to(device)
-                inputs = {'context': context[0].to(device)} if context else {}
+                inputs = {}
+                if context_dim:
+                    inputs['context'] = extras.pop(0).to(device)
+                override_targets = extras.pop(0).to(device) if settings['predict_overrides'] and extras else None
                 optimizer.zero_grad(set_to_none=True)
-                values = joint_loss(model(signal, reconstruct=settings['reconstruction_weight'] > 0, **inputs),
-                                    labels, signal, valid_frames, settings['reconstruction_weight'], settings['beta'])
+                values = joint_loss(
+                    model(signal, reconstruct=settings['reconstruction_weight'] > 0, **inputs),
+                    labels, signal, valid_frames, settings['reconstruction_weight'], settings['beta'],
+                    override_targets=override_targets,
+                )
                 if not torch.isfinite(values['loss']):
                     raise RuntimeError('Non-finite classification training loss')
                 values['loss'].backward()
@@ -473,7 +542,8 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
                 if batch_index == 1 or batch_index % 50 == 0:
                     print(f'Epoch {epoch}/{settings["epochs"]}: batch {batch_index}/{len(loaders["train"])}; '
                           f'loss={sums["loss"]/count:.6g}; CE={sums["ce_loss"]/count:.6f}; '
-                          f'MSE={sums["reconstruction_loss"]/count:.6g}; KL={sums["kl_loss"]/count:.6g}', flush=True)
+                          f'MSE={sums["reconstruction_loss"]/count:.6g}; KL={sums["kl_loss"]/count:.6g}; '
+                          f'Override={sums["override_loss"]/count:.6g}', flush=True)
             should_evaluate = epoch % settings['eval_every'] == 0 or epoch == settings['epochs']
             val = evaluate(model, loaders['val'], class_names)[0] if should_evaluate else None
             test = evaluate(model, loaders['test'], class_names)[0] if should_evaluate and settings['test_during_training'] else None
@@ -519,8 +589,12 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
         if best_state is None:
             raise RuntimeError('No validation-selected checkpoint exists')
         model.load_state_dict(best_state)
-        validation_metrics, _, _ = evaluate(model, loaders['val'], class_names)
-        test_metrics, test_truth, test_scores = evaluate(model, loaders['test'], class_names)
+        validation_result = evaluate(model, loaders['val'], class_names)
+        test_result = evaluate(model, loaders['test'], class_names)
+        validation_metrics = validation_result[0]
+        test_metrics, test_truth, test_scores = test_result[:3]
+        test_override_truth = test_result[3] if settings['predict_overrides'] else None
+        test_override_predictions = test_result[4] if settings['predict_overrides'] else None
         baseline_class = int(train_counts.argmax())
         majority = classification_metrics(test_truth, np.full(len(test_truth), baseline_class), class_names)
         metrics = {'task': 'classification', 'model_family': model_family, 'device': str(device), 'class_names': class_names,
@@ -539,17 +613,26 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
                    'final_checkpoint': str(output/'final.pt'), 'last_checkpoint': str(output/'last.pt'),
                    'model_input': model_input, 'quality_target': settings['quality_target'],
                    'with_context': settings['with_context'],
+                   'predict_overrides': settings['predict_overrides'],
                    'test_selection_policy': 'Periodic test is observational only; best uses validation macro F1', **metadata}
         atomic_json(metrics, output/'metrics.json')
         predictions = []
-        for source, truth, probabilities in zip(subsets['test'], test_truth, test_scores):
+        for index, (source, truth, probabilities) in enumerate(zip(subsets['test'], test_truth, test_scores)):
             predicted = int(probabilities.argmax())
-            predictions.append({'sample_id': source['sample_id'], 'base_sample_id': source['base_sample_id'],
+            row = {'sample_id': source['sample_id'], 'base_sample_id': source['base_sample_id'],
                 'recording_id': source['recording_id'], 'source_recording_id': source['source_recording_id'],
                 'wav_file': source['wav_file'], 'absolute_wav_file': str((data_dir/source['wav_file']).resolve()),
                 'true_label_index': int(truth), 'true_label': class_names[int(truth)],
                 'predicted_label_index': predicted, 'predicted_label': class_names[predicted],
-                **{f'probability_class_{index}': float(value) for index, value in enumerate(probabilities)}})
+                **{f'probability_class_{class_index}': float(value) for class_index, value in enumerate(probabilities)}}
+            if settings['predict_overrides']:
+                row.update({
+                    'true_spindle_override_percent': float(test_override_truth[index, 0]),
+                    'true_feed_override_percent': float(test_override_truth[index, 1]),
+                    'predicted_spindle_override_percent': float(test_override_predictions[index, 0]),
+                    'predicted_feed_override_percent': float(test_override_predictions[index, 1]),
+                })
+            predictions.append(row)
         _write_csv(output/'test_predictions.csv', predictions)
         best_lines = [
             section_heading(f'Best Checkpoint | Epoch {best_epoch}'),

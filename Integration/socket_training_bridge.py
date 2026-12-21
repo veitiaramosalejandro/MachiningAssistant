@@ -99,6 +99,11 @@ def _checkpoint_contract() -> dict[str, Any]:
         "context_dim": len(STREAM_FEATURE_NAMES),
         "context_features": list(STREAM_FEATURE_NAMES),
         "class_names": list(MODEL_CLASS_NAMES),
+        "output_fields": [
+            "qualityClassification",
+            "spindleOverridePercent",
+            "feedOverridePercent",
+        ],
     }
 
 
@@ -286,6 +291,10 @@ class SocketTrainingBridge:
                 raise ValueError("Socket model must consume 44100 Hz audio")
             if getattr(self.predictor, "valid_frames", WINDOW_FRAMES) != WINDOW_FRAMES:
                 raise ValueError("Socket model must consume complete five-second windows")
+            if (model is not None or checkpoint is not None) and not getattr(self.predictor, "predict_overrides", False):
+                raise ValueError(
+                    "Socket aiMode=2 requires a multitask checkpoint with quality and override outputs"
+                )
         self._lock = threading.RLock()
         self._sessions: dict[str, dict[str, Any]] = {}
         self._initial_context_payloads: dict[str, dict[str, str]] = {}
@@ -783,6 +792,9 @@ class SocketTrainingBridge:
                         "endSeconds": prediction.get("end_s"),
                         "predictedClassIndex": prediction.get("predicted_class_index"),
                         "predictedLabel": prediction.get("predicted_label"),
+                        "qualityClassification": prediction.get("quality_classification"),
+                        "spindleOverridePercent": prediction.get("spindle_override_percent"),
+                        "feedOverridePercent": prediction.get("feed_override_percent"),
                         "confidence": prediction.get("confidence"),
                         "classProbabilities": prediction.get("class_probabilities", {}),
                         "modelId": prediction.get("model_id"),
@@ -948,6 +960,8 @@ class SocketTrainingBridge:
             raise ValueError("promoted checkpoint must consume 44100 Hz audio")
         if getattr(predictor, "valid_frames", WINDOW_FRAMES) != WINDOW_FRAMES:
             raise ValueError("promoted checkpoint must consume complete five-second windows")
+        if not getattr(predictor, "predict_overrides", False):
+            raise ValueError("promoted checkpoint must provide quality and spindle/feed override outputs")
         with self._lock:
             self.predictor = predictor
             self.checkpoint = checkpoint

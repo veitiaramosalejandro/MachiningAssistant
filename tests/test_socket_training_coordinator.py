@@ -52,6 +52,9 @@ def test_ai_mode_two_publishes_result_callback(tmp_path):
             return {
                 "predicted_class_index": 0,
                 "predicted_label": "good",
+                "quality_classification": 5,
+                "spindle_override_percent": 79.0,
+                "feed_override_percent": 73.0,
                 "confidence": 0.9,
                 "class_probabilities": {"good": 0.9},
                 "start_s": 0.0,
@@ -65,6 +68,9 @@ def test_ai_mode_two_publishes_result_callback(tmp_path):
 
     assert results[0]["sessionId"] == SESSION_ID
     assert results[0]["predictedLabel"] == "good"
+    assert results[0]["qualityClassification"] == 5
+    assert results[0]["spindleOverridePercent"] == 79.0
+    assert results[0]["feedOverridePercent"] == 73.0
     assert bridge.status(SESSION_ID)["learning_session"] is False
     bridge.close(wait=True)
 

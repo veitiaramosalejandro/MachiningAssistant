@@ -9,6 +9,7 @@ from Dataset.Preprocessing.quality_context import (
     context_values,
     encode_context,
     fit_context_schema,
+    model_context_features,
     read_context_timeline,
 )
 
@@ -97,3 +98,19 @@ def test_encoder_preserves_unknown_and_missing_values_after_serialization():
     np.testing.assert_array_equal(valid[8:11], [0, 0, 1])
     np.testing.assert_array_equal(invalid[8:11], [0, 1, 0])
     np.testing.assert_array_equal(missing[8:11], [1, 0, 0])
+
+
+def test_model_context_features_remove_override_targets_and_derived_values():
+    original = {
+        'Parameters': {
+            'SpindleSpeed': {'ProgrammedRpm': 1700, 'AdjustmentPercent': 79, 'AdjustedRpm': 1343},
+            'FeedRate': {'ProgrammedMmPerMin': 1400, 'AdjustmentPercent': 73, 'AdjustedMmPerMin': 1022},
+        },
+        'Tool': {'DiameterMm': 12},
+    }
+
+    features = model_context_features(original)
+
+    assert features['Parameters']['SpindleSpeed'] == {'ProgrammedRpm': 1700}
+    assert features['Parameters']['FeedRate'] == {'ProgrammedMmPerMin': 1400}
+    assert original['Parameters']['SpindleSpeed']['AdjustmentPercent'] == 79

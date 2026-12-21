@@ -136,6 +136,13 @@ entrada de contexto es el objeto completo de `payload.data` en camelCase. Se
 normaliza a la forma canónica `Tool`/`Parameters` antes de alinearla con el
 audio; no se debe sustituir por `event.quality` ni por una predicción previa.
 
+Los checkpoints multitarea entrenados para el socket tienen tres salidas:
+`qualityClassification`, `spindleOverridePercent` y
+`feedOverridePercent`. Las dos últimas son cabezas regresoras entrenadas con
+los overrides observados, pero esos overrides y sus valores ajustados se
+eliminan de las features de contexto para evitar fuga del objetivo. Un
+checkpoint antiguo de calidad solamente no se acepta para `aiMode=2`.
+
 默认设备为 `--device auto`：启动时实际执行一次 CUDA 分配、矩阵计算和同步，成功后使用 GPU，否则说明原因并回退 CPU。
 `--device cpu` 固定使用 CPU，`--device cuda` 则要求 CUDA 检查通过，失败会直接报告错误。训练入口、推理入口、独立模拟脚本和分类验证脚本都接受这三个选择。日志及
 JSON 结果中的 `device` 记录实际使用的设备。

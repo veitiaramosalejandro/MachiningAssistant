@@ -26,6 +26,7 @@ class StateClassifier(nn.Module):
         *,
         context_dim: int = 0,
         context_embedding_dim: int = 0,
+        predict_overrides: bool = False,
     ) -> None:
         super().__init__()
         if num_classes < 2:
@@ -41,10 +42,16 @@ class StateClassifier(nn.Module):
             raise ValueError("context_embedding_dim requires context_dim")
         self.context_dim = context_dim
         self.context_embedding_dim = context_embedding_dim
+        self.predict_overrides = bool(predict_overrides)
+        feature_dim = self.config.latent_dim + (context_embedding_dim or context_dim)
         self.classifier = nn.Sequential(
-            nn.Linear(self.config.latent_dim + (context_embedding_dim or context_dim), 32),
+            nn.Linear(feature_dim, 32),
             nn.GELU(),
             nn.Linear(32, num_classes),
+        )
+        self.override_head = (
+            nn.Sequential(nn.Linear(feature_dim, 32), nn.GELU(), nn.Linear(32, 2))
+            if self.predict_overrides else None
         )
         self.context_encoder = (
             nn.Linear(context_dim, context_embedding_dim)
@@ -96,7 +103,12 @@ class StateClassifier(nn.Module):
         elif context is not None:
             raise ValueError("This classifier was built for waveform input only")
         head = self.quality_head if quality_head is None else quality_head
-        return {**output, "logits": head(features)}
+        result = {**output, "logits": head(features)}
+        if self.override_head is not None:
+            # Percentages are constrained to the machine's supported 0..150
+            # range. Training losses can therefore use the same physical unit.
+            result["override_percent"] = 150.0 * torch.sigmoid(self.override_head(features))
+        return result
 
 
 def classification_loss(

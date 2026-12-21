@@ -318,7 +318,7 @@ class RawFourClassDataset(Dataset):
     """Lazy CSV-indexed WAV samples with optional pre-encoded context."""
 
     def __init__(self, data_dir, rows, normalizer, input_length, valid_frames=VALID_FRAMES, *,
-                 class_names=None, context_vectors=None):
+                 class_names=None, context_vectors=None, override_targets=None):
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.rows = list(rows)
         self.normalizer = normalizer
@@ -333,6 +333,13 @@ class RawFourClassDataset(Dataset):
         self.context_vectors = None if context_vectors is None else list(context_vectors)
         if self.context_vectors is not None and len(self.context_vectors) != len(self.rows):
             raise ValueError('Each dataset row must have exactly one context vector')
+        self.override_targets = None if override_targets is None else list(override_targets)
+        if self.override_targets is not None:
+            if len(self.override_targets) != len(self.rows):
+                raise ValueError('Each dataset row must have exactly one override target vector')
+            if any(np.asarray(value).shape != (2,) or not np.isfinite(value).all()
+                   for value in self.override_targets):
+                raise ValueError('Override targets must be finite spindle/feed percentage pairs')
 
     def __len__(self):
         return len(self.rows)
@@ -343,5 +350,7 @@ class RawFourClassDataset(Dataset):
         signal = prepare_signal(pcm, self.normalizer, self.input_length, self.valid_frames)
         sample = torch.from_numpy(signal), torch.tensor(row['label_index'], dtype=torch.long)
         if self.context_vectors is not None:
-            return *sample, torch.as_tensor(self.context_vectors[index], dtype=torch.float32)
+            sample = (*sample, torch.as_tensor(self.context_vectors[index], dtype=torch.float32))
+        if self.override_targets is not None:
+            sample = (*sample, torch.as_tensor(self.override_targets[index], dtype=torch.float32))
         return sample

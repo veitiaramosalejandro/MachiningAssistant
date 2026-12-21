@@ -426,6 +426,7 @@ class TrainingCoordinator:
         device: str = "cpu",
         threads: int = 1,
         with_context: bool = False,
+        predict_overrides: bool = True,
         min_labeled_windows: int = 120,
         auto_train: bool = True,
         auto_promote: bool = True,
@@ -443,7 +444,8 @@ class TrainingCoordinator:
         self.epochs = epochs
         self.device = device
         self.threads = threads
-        self.with_context = with_context
+        self.predict_overrides = bool(predict_overrides)
+        self.with_context = bool(with_context) or self.predict_overrides
         self.min_labeled_windows = min_labeled_windows
         self.auto_train = auto_train
         self.auto_promote = auto_promote
@@ -547,6 +549,7 @@ class TrainingCoordinator:
                        "--mode", "train", "--task", "classification", "--model", "cnn",
                        "--device", self.device, "--epochs", str(self.epochs),
                        "--threads", str(self.threads), "--quality-target", "recorded",
+                       "--predict-overrides" if self.predict_overrides else "--no-predict-overrides",
                        "--data-dir", str(prepared), "--csv", str(prepared / "segments.csv"),
                        "--output-dir", str(output_root)]
             if self.with_context:

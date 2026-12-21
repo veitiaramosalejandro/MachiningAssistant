@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from copy import deepcopy
 from dataclasses import dataclass
 import json
 import math
@@ -86,6 +87,38 @@ def context_values(context):
         values[field] = percent
         values[f'{channel}_adjustment_status'] = status
     return values
+
+
+def model_context_features(context):
+    """Return context features with supervised override targets removed.
+
+    ``AdjustmentPercent`` is the target of the multitask override heads.  The
+    adjusted RPM/feed values are deterministic consequences of that target and
+    must also be removed to prevent target leakage.  The original context is
+    never mutated and remains available for audit/export.
+    """
+    if not isinstance(context, dict):
+        raise ValueError('Expected a context object')
+    result = deepcopy(context)
+    parameters = result.get('Parameters')
+    if not isinstance(parameters, dict):
+        parameters = result.get('parameters')
+    if not isinstance(parameters, dict):
+        return result
+    for group, adjusted_name in (
+        ('SpindleSpeed', 'AdjustedRpm'),
+        ('FeedRate', 'AdjustedMmPerMin'),
+    ):
+        current = parameters.get(group)
+        if not isinstance(current, dict):
+            current = parameters.get(group[:1].lower() + group[1:])
+        if not isinstance(current, dict):
+            continue
+        current.pop('AdjustmentPercent', None)
+        current.pop('adjustmentPercent', None)
+        current.pop(adjusted_name, None)
+        current.pop(adjusted_name[:1].lower() + adjusted_name[1:], None)
+    return result
 
 
 def _set_field(context, path, value):

@@ -25,9 +25,10 @@ class TinyConfig:
 
 
 class TinyClassifier(torch.nn.Module):
-    def __init__(self, config, num_classes):
+    def __init__(self, config, num_classes, predict_overrides=False):
         super().__init__()
         self.head = torch.nn.Linear(config.input_channels, num_classes)
+        self.override_head = torch.nn.Linear(config.input_channels, 2) if predict_overrides else None
         self.received = None
 
     def forward(self, values, reconstruct=True):
@@ -36,7 +37,10 @@ class TinyClassifier(torch.nn.Module):
         assert not torch.is_grad_enabled()
         self.received = values.detach().clone()
         features = values[:, :fourclass_data.VALID_FRAMES].mean(dim=1)
-        return {'logits': self.head(features)}
+        output = {'logits': self.head(features)}
+        if self.override_head is not None:
+            output['override_percent'] = 150. * torch.sigmoid(self.override_head(features))
+        return output
 
 
 def save_checkpoint(path, family='CNN1D-VAE', names=None, *, synthetic=True):
@@ -124,6 +128,32 @@ def test_pcm_and_wav_share_preprocessing_and_predictions(tmp_path):
     assert engine.sample_rate == 44100 and engine.valid_frames == 220500
     with pytest.raises(ValueError, match='sample rate'):
         engine.predict_pcm(pcm, sample_rate=48000)
+
+
+def test_multitask_checkpoint_returns_quality_and_override_outputs(tmp_path):
+    path, wav = tmp_path / 'multitask.pt', tmp_path / 'sample.wav'
+    payload = save_checkpoint(path)
+    config = TinyConfig(fourclass_data.model_input_length('CNN1D-VAE'))
+    model = TinyClassifier(config, len(DEFAULT_NAMES), predict_overrides=True)
+    with torch.no_grad():
+        model.head.weight.zero_()
+        model.head.bias.copy_(torch.arange(len(DEFAULT_NAMES), dtype=torch.float32))
+        model.override_head.weight.zero_()
+        model.override_head.bias.zero_()
+    payload.update(
+        class_names=['1', '2', '3', '4', '5'],
+        predict_overrides=True,
+        model_state_dict=model.state_dict(),
+    )
+    torch.save(payload, path)
+    save_wav(wav)
+
+    engine = prediction.WavClassifier(path, 'CNN1D-VAE', TinyClassifier, TinyConfig, device='cpu')
+    result = engine.predict_wav(wav)
+
+    assert result['quality_classification'] == 5
+    assert result['spindle_override_percent'] == pytest.approx(75.)
+    assert result['feed_override_percent'] == pytest.approx(75.)
 
 
 @pytest.mark.parametrize('change,match', [

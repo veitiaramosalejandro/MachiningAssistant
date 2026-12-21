@@ -117,6 +117,24 @@ def test_reconstruction_loss_excludes_alignment_padding_and_keeps_valid_gradient
     assert prediction.grad[:, VALID:].count_nonzero() == 0
 
 
+def test_multitask_classifier_exposes_quality_and_override_heads(monkeypatch):
+    StateClassifier, ModelConfig = model_classes('CNN1D-VAE', monkeypatch)
+    model = StateClassifier(
+        ModelConfig(sequence_length=64, input_channels=2, latent_dim=4),
+        num_classes=5,
+        context_dim=3,
+        predict_overrides=True,
+    )
+    output = model(
+        torch.randn(2, 64, 2),
+        reconstruct=False,
+        context=torch.randn(2, 3),
+    )
+    assert output['logits'].shape == (2, 5)
+    assert output['override_percent'].shape == (2, 2)
+    assert torch.all((output['override_percent'] >= 0) & (output['override_percent'] <= 150))
+
+
 def test_metrics_keep_all_configured_classes_but_balance_only_present_true_classes():
     metrics = training.classification_metrics([0, 2], [0, 2], ['a', 'b', 'c'])
     assert metrics['accuracy'] == metrics['balanced_accuracy'] == 1

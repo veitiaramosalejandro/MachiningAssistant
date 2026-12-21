@@ -21,6 +21,7 @@ class StateClassifier(nn.Module):
         *,
         context_dim: int = 0,
         context_embedding_dim: int = 0,
+        predict_overrides: bool = False,
     ):
         super().__init__()
         if not isinstance(num_classes, int) or isinstance(num_classes, bool) or num_classes < 2:
@@ -35,11 +36,17 @@ class StateClassifier(nn.Module):
             raise ValueError("context_embedding_dim requires context_dim")
         self.context_dim = context_dim
         self.context_embedding_dim = context_embedding_dim
+        self.predict_overrides = bool(predict_overrides)
         self.vae = VAE(config)
+        feature_dim = config.latent_dim + (context_embedding_dim or context_dim)
         self.head = nn.Sequential(
-            nn.Linear(config.latent_dim + (context_embedding_dim or context_dim), 32),
+            nn.Linear(feature_dim, 32),
             nn.GELU(),
             nn.Linear(32, num_classes),
+        )
+        self.override_head = (
+            nn.Sequential(nn.Linear(feature_dim, 32), nn.GELU(), nn.Linear(32, 2))
+            if self.predict_overrides else None
         )
         self.context_encoder = (
             nn.Linear(context_dim, context_embedding_dim)
@@ -79,6 +86,8 @@ class StateClassifier(nn.Module):
             raise ValueError("This classifier was built for waveform input only")
         head = self.quality_head if quality_head is None else quality_head
         output["logits"] = head(features)
+        if self.override_head is not None:
+            output["override_percent"] = 150.0 * torch.sigmoid(self.override_head(features))
         return output
 
 

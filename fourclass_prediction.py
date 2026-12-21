@@ -16,7 +16,7 @@ import torch
 from Dataset.Preprocessing import fourclass_data
 from Dataset.Preprocessing.quality_context import (
     MAX_ADJUSTMENT_PERCENT, MIN_ADJUSTMENT_PERCENT, context_for_recording, context_size,
-    context_values, encode_context, normalize_category, read_context_timeline,
+    context_values, encode_context, model_context_features, normalize_category, read_context_timeline,
 )
 from device_support import resolve_device
 
@@ -195,8 +195,11 @@ class WavClassifier:
             raise ValueError('Checkpoint lacks model_state_dict')
         self.device = resolve_device(device)
         self.context_schema = state.get('context_schema') or None
-        model_options = {'context_dim': context_size(self.context_schema)} if self.context_schema else {}
-        self.model = classifier_type(config_type(**config), num_classes=len(self.class_names), **model_options)
+        self.predict_overrides = bool(state.get('predict_overrides', False))
+        constructor_options = {'context_dim': context_size(self.context_schema)} if self.context_schema else {}
+        if self.predict_overrides:
+            constructor_options['predict_overrides'] = True
+        self.model = classifier_type(config_type(**config), num_classes=len(self.class_names), **constructor_options)
         self.model.load_state_dict(state['model_state_dict'])
         self.model.to(self.device)
         self.model.eval()
@@ -239,14 +242,27 @@ class WavClassifier:
         tensor = torch.from_numpy(np.ascontiguousarray(prepared))[None].to(self.device)
         with torch.inference_mode():
             if self.context_schema:
-                features = torch.from_numpy(encode_context(context, self.context_schema))[None].to(self.device)
+                features = torch.from_numpy(
+                    encode_context(model_context_features(context), self.context_schema)
+                )[None].to(self.device)
                 model_options['context'] = features
             output = self.model(tensor, reconstruct=False, **model_options)
             logits = output['logits']
             if tuple(logits.shape) != (1, len(self.class_names)) or not torch.isfinite(logits).all():
                 raise RuntimeError('Classifier returned invalid class logits')
             probabilities = logits.softmax(dim=-1)[0].cpu().tolist()
+            override_percent = None
+            if self.predict_overrides:
+                override_tensor = output.get('override_percent')
+                if override_tensor is None or tuple(override_tensor.shape) != (1, 2):
+                    raise RuntimeError('Multitask checkpoint returned no spindle/feed override outputs')
+                override_percent = override_tensor[0].cpu().tolist()
         predicted = int(np.argmax(probabilities))
+        predicted_quality = self.class_names[predicted]
+        try:
+            quality_classification = int(float(predicted_quality))
+        except (TypeError, ValueError):
+            quality_classification = predicted_quality
         return {
             'task': 'classification', 'model_family': self.model_family,
             'device': str(self.device),
@@ -257,6 +273,9 @@ class WavClassifier:
             'padded_frames': self.input_length-self.valid_frames,
             'num_classes': len(self.class_names), 'class_names': self.class_names,
             'predicted_class_index': predicted, 'predicted_label': self.class_names[predicted],
+            'quality_classification': quality_classification,
+            'spindle_override_percent': override_percent[0] if override_percent is not None else None,
+            'feed_override_percent': override_percent[1] if override_percent is not None else None,
             'quality_label': self.class_names[predicted],
             'part_material': material.strip() if material_key is not None else None,
             'part_material_display': material_display,
