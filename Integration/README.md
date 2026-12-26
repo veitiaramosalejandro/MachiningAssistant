@@ -104,11 +104,13 @@ MachiningMonitor. El modo `monitor-socket` de `main.py` reúne ambos pasos:
 & .venv\Scripts\python.exe main.py `
   --mode monitor-socket `
   --model cnn `
-  --checkpoint models\cnn-quality-demo.pt `
+  --checkpoint runs\rtsp\training_data\<real-run>\classification\cnn\best.pt `
   --device cpu
 ```
 
-Cada ventana completa de cinco segundos se conserva en `audio_windows/`.
+`models/cnn-quality-demo.pt` queda reservado para pruebas de compatibilidad; no
+se debe usar como modelo productivo. Cada ventana completa de cinco segundos se
+conserva en `audio_windows/`.
 Solo las sesiones `aiMode=2` se clasifican con `StreamingClassifier` y
 escriben predicciones en `live_predictions.jsonl`; `aiMode=1` conserva el
 audio, las etiquetas reales y el contexto observado en
@@ -124,8 +126,10 @@ Cuando `analysis.start.payload.aiMode == 1`, el servicio considera la sesión
 una captura de aprendizaje para CNN1D-VAE. Si el contexto de `analysis.data`
 contiene `qualityClassification`, se valida y se guarda como objetivo separado
 de las features: `EXCELLENT=5`, `GOOD=4`, `COMPLIANT=3`, `POOR=2` y
-`NON-COMPLIANT=1`. También se guarda el índice cero-based compatible con
-`fourclass_data.py` (`score - 1`). Una ventana solo queda
+`NON-COMPLIANT=1` en el legado; el contrato actual es `0=Unclassified`,
+`1=Non-conforming`, `2=Deficient`, `3=Conforming`, `4=Good`, `5=Excellent`,
+`6=Off` y `7=Empty`. También se guarda el score numérico original y el índice
+del dataset. Una ventana solo queda
 `training_eligible=true` cuando tiene audio completo, contexto válido y una
 etiqueta estable; no se usa `event.quality`. Al recibir `analysis.stop`, el
 coordinador puede exportar la sesión y encolarla para entrenamiento en segundo
@@ -141,7 +145,14 @@ Los checkpoints multitarea entrenados para el socket tienen tres salidas:
 `feedOverridePercent`. Las dos últimas son cabezas regresoras entrenadas con
 los overrides observados, pero esos overrides y sus valores ajustados se
 eliminan de las features de contexto para evitar fuga del objetivo. Un
-checkpoint antiguo de calidad solamente no se acepta para `aiMode=2`.
+ checkpoint de calidad solamente sí puede usarse: sus overrides se publican
+ como `null` y `overrideOutputsAvailable=false`. Nunca se generan overrides
+ artificiales.
+
+Las respuestas `analysis.result` incluyen `requestId`, `sessionId`,
+`firstFrame/endFrame`, probabilidades, contrato del modelo, alineación,
+calidad del dato y `diagnosticOnly`. Hasta calibrar y validar con datos reales,
+las predicciones son shadow/diagnostic-only y no pueden accionar la CNC.
 
 默认设备为 `--device auto`：启动时实际执行一次 CUDA 分配、矩阵计算和同步，成功后使用 GPU，否则说明原因并回退 CPU。
 `--device cpu` 固定使用 CPU，`--device cuda` 则要求 CUDA 检查通过，失败会直接报告错误。训练入口、推理入口、独立模拟脚本和分类验证脚本都接受这三个选择。日志及

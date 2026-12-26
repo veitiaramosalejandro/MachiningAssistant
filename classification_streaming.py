@@ -37,6 +37,7 @@ class StreamingClassifier:
         self.pending_frames = 0
         self.input_frames = 0
         self.processed_frames = 0
+        self.source_frame_origin = None
         self.emitted_windows = 0
         self._finished = False
 
@@ -63,7 +64,7 @@ class StreamingClassifier:
             remaining -= count
         self.pending_frames -= self.valid_frames
 
-    def push(self, pcm, sample_rate=None):
+    def push(self, pcm, sample_rate=None, first_frame=None):
         if self._finished:
             raise RuntimeError('Session is finished; call reset() or create a new session before another recording')
         if sample_rate is not None and sample_rate != self.sample_rate:
@@ -75,6 +76,18 @@ class StreamingClassifier:
             raise ValueError('PCM chunk contains non-finite values')
         if not len(values):
             return []
+        if first_frame is not None:
+            if isinstance(first_frame, bool) or not isinstance(first_frame, (int, np.integer)) or first_frame < 0:
+                raise ValueError('first_frame must be a nonnegative integer')
+            if self.source_frame_origin is None:
+                self.source_frame_origin = int(first_frame)
+            expected = self.source_frame_origin + self.input_frames
+            if int(first_frame) != expected:
+                raise ValueError(
+                    f'audio frame discontinuity: expected {expected}, received {int(first_frame)}'
+                )
+        elif self.source_frame_origin is None:
+            self.source_frame_origin = 0
         # Own buffered data so a caller can reuse its capture buffer safely.
         self._chunks.append(np.ascontiguousarray(values).copy())
         self.input_frames += len(values)
@@ -82,7 +95,7 @@ class StreamingClassifier:
         results = []
         while self.pending_frames >= self.valid_frames:
             window = self._next_window()
-            start = self.processed_frames
+            start = self.source_frame_origin + self.processed_frames
             end = start+self.valid_frames
             context = {} if self.context_provider is None else {
                 'context': self.context_provider(start/self.sample_rate, end/self.sample_rate),
@@ -94,7 +107,7 @@ class StreamingClassifier:
             # Commit consumption after successful inference; no input is lost
             # merely because a caller catches an inference exception.
             self._consume_window()
-            self.processed_frames = end
+            self.processed_frames += self.valid_frames
             self.emitted_windows += 1
         return results
 

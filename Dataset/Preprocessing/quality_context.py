@@ -89,6 +89,25 @@ def context_values(context):
     return values
 
 
+def override_target_values(context):
+    """Return raw override percentages for supervised regression targets.
+
+    Feature encoding intentionally treats the normal operating range as
+    70..150, but the socket contract allows model outputs from 0..150.  The
+    training targets must therefore be read without applying the feature
+    range filter; missing or out-of-contract values are rejected by the
+    trainer instead of being fabricated.
+    """
+    return {
+        'spindle_override_percent': _number(
+            _field(context, NUMERIC_FIELDS['spindle_adjustment_percent'])
+        ),
+        'feed_override_percent': _number(
+            _field(context, NUMERIC_FIELDS['feed_adjustment_percent'])
+        ),
+    }
+
+
 def model_context_features(context):
     """Return context features with supervised override targets removed.
 

@@ -236,6 +236,7 @@ class _AnalysisSession:
     lease_deadline: float
     sequence: int = 0
     last_data: str | None = None
+    last_request_id: str | None = None
     latest_context: Payload | None = None
     latest_message: Payload | None = None
     initial_contexts: dict[str, str] = field(default_factory=dict)
@@ -547,7 +548,7 @@ class MachiningMonitorSocketServer:
         self,
         *,
         host: str = "0.0.0.0",
-        port: int = 17444,
+        port: int = 7444,
         certificate_file: str | Path,
         private_key_file: str | Path | None = None,
         on_start: MessageHandler | None = None,
@@ -660,8 +661,14 @@ class MachiningMonitorSocketServer:
             return
         response = dict(payload)
         response.setdefault("state", "result")
-        print()
-        await self._write_frame(writer, encode_message("analysis.result", uuid4(), response))
+        session = self._sessions.get(session_id)
+        request_id = response.get("requestId")
+        if not isinstance(request_id, str) and session is not None:
+            request_id = session.last_request_id
+        if not isinstance(request_id, str):
+            request_id = str(uuid4())
+        response.setdefault("requestId", request_id)
+        await self._write_frame(writer, encode_message("analysis.result", request_id, response))
 
     async def _write_frame(self, writer: asyncio.StreamWriter, frame: bytes) -> None:
         lock = self._writer_locks.setdefault(id(writer), asyncio.Lock())
@@ -687,11 +694,21 @@ class MachiningMonitorSocketServer:
                     break
 
                 try:
+                    session_id = message["payload"].get("sessionId")
+                    session = self._sessions.get(session_id) if isinstance(session_id, str) else None
+                    if session is not None and message["type"] in {
+                        "analysis.data", "analysis.initialContext", "analysis.heartbeat"
+                    }:
+                        session.last_request_id = message["requestId"]
                     if message["type"] == "analysis.start" and isinstance(message["payload"].get("sessionId"), str):
                         # Register before starting the RTSP task so a very fast
                         # first window can still publish its aiMode=2 result.
                         self._session_writers[message["payload"]["sessionId"]] = writer
                     response = await self._dispatch(message["type"], message["payload"])
+                    if message["type"] == "analysis.start":
+                        session = self._sessions.get(message["payload"].get("sessionId"))
+                        if session is not None:
+                            session.last_request_id = message["requestId"]
                 except _SocketRequestError as exc:
                     self._log_request(message, result="rejected", reason=exc.category)
                     break
@@ -751,12 +768,12 @@ class MachiningMonitorSocketServer:
             "analysis.stop",
         }:
             return
-        #if result != "accepted":
-        #    self._logger(
-        #        "Analyzer request "
-        #        f"type={message_type} requestId={request_id} sessionId={session_id} "
-        #        f"revisionId={revision_id} result={result} reason={reason}"
-        #    )
+        if result != "accepted":
+            self._logger(
+                "Analyzer request "
+                f"type={message_type} requestId={request_id} sessionId={session_id} "
+                f"revisionId={revision_id} result={result} reason={reason}"
+            )
 
     @staticmethod
     def _safe_protocol_reason(exc: BaseException) -> str:
@@ -851,27 +868,30 @@ class MachiningMonitorSocketServer:
             state=state,
             lease_deadline=time.monotonic() + payload["leaseSeconds"],
         )
-        session.audio = _AudioStreamWorker(
-            session_id=session_id,
-            url=payload["url"],
-            username=payload["username"],
-            password=payload["password"],
-            ffmpeg=self._ffmpeg,
-            transport=self._audio_transport,
-            chunk_ms=self._audio_chunk_ms,
-            context_provider=lambda: session.latest_context or {},
-            on_audio=self._on_audio,
-            logger=self._logger,
-        )
+        if payload["aiMode"] != 0:
+            session.audio = _AudioStreamWorker(
+                session_id=session_id,
+                url=payload["url"],
+                username=payload["username"],
+                password=payload["password"],
+                ffmpeg=self._ffmpeg,
+                transport=self._audio_transport,
+                chunk_ms=self._audio_chunk_ms,
+                context_provider=lambda: session.latest_context or {},
+                on_audio=self._on_audio,
+                logger=self._logger,
+            )
         self._sessions[session_id] = session
         try:
-            await session.audio.start()
-            if payload["waitForAudio"]:
+            if session.audio is not None:
+                await session.audio.start()
+            if payload["waitForAudio"] and session.audio is not None:
                 await session.audio.wait_ready()
                 response = {**response, "state": "audioReady"}
         except Exception:
             self._sessions.pop(session_id, None)
-            await session.audio.stop()
+            if session.audio is not None:
+                await session.audio.stop()
             raise
         return response
 
@@ -959,7 +979,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="0.0.0.0",
         help="Local bind address; 0.0.0.0 accepts connections on localhost and all network interfaces",
     )
-    parser.add_argument("--port", type=int, default=17444, help="TLS socket port")
+    parser.add_argument("--port", type=int, default=7444, help="TLS socket port")
     parser.add_argument("--ffmpeg", default=DEFAULT_FFMPEG, help="FFmpeg executable used for each RTSP session")
     parser.add_argument("--audio-transport", choices=("tcp", "udp"), default="tcp")
     parser.add_argument("--audio-chunk-ms", type=int, default=DEFAULT_AUDIO_CHUNK_MS)
@@ -982,7 +1002,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--training-split", choices=("train", "val", "test"), default="train")
     parser.add_argument("--training-epochs", type=int, default=1)
     parser.add_argument("--training-device", choices=("auto", "cpu", "cuda"), default=None)
-    parser.add_argument("--training-with-context", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument(
+        "--training-with-context", action=argparse.BooleanOptionalAction, default=True,
+        help="Automatic training: include the recorded CNC context (default enabled)",
+    )
+    parser.add_argument(
+        "--training-predict-overrides", action=argparse.BooleanOptionalAction, default=False,
+        help="Train spindle/feed heads only from observed valid override targets; default disabled",
+    )
     parser.add_argument("--training-min-labeled-windows", type=int, default=DEFAULT_MINIMUM_LABELED_WINDOWS)
     parser.add_argument("--auto-train-on-stop", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--auto-promote", action=argparse.BooleanOptionalAction, default=True)
@@ -1029,6 +1056,7 @@ async def _run_server(args: argparse.Namespace) -> None:
         checkpoint=args.checkpoint,
         device=args.device,
         minimum_labeled_windows=args.training_min_labeled_windows,
+        require_inference_model=True,
     )
     coordinator = TrainingCoordinator(
         data_root=args.training_data_root,
@@ -1037,6 +1065,7 @@ async def _run_server(args: argparse.Namespace) -> None:
         device=args.training_device or args.device,
         threads=args.threads,
         with_context=args.training_with_context,
+        predict_overrides=args.training_predict_overrides,
         min_labeled_windows=args.training_min_labeled_windows,
         auto_train=args.auto_train_on_stop,
         auto_promote=args.auto_promote,
@@ -1075,7 +1104,14 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.run(_run_server(args))
     except KeyboardInterrupt:
         print("MachiningMonitor Analyzer socket stopped.")
-    except (FileNotFoundError, OSError, ssl.SSLError, ValueError) as exc:
+    except ValueError as exc:
+        print(exc)
+        print(
+            "No se pudo iniciar el Analyzer: " + str(exc),
+            file=sys.stderr,
+        )
+        return 2
+    except (FileNotFoundError, OSError, ssl.SSLError) as exc:
         print(
             "No se pudo iniciar el servidor TLS: " + str(exc) +
             "\nGenere el certificado con: "

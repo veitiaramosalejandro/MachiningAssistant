@@ -11,6 +11,7 @@ import argparse
 from copy import deepcopy
 import csv
 from dataclasses import asdict
+import hashlib
 import json
 from pathlib import Path
 import random
@@ -27,8 +28,8 @@ from Dataset.Preprocessing.fourclass_data import (
 )
 from Dataset.Preprocessing.active_dataset import resolve_dataset_dir
 from Dataset.Preprocessing.quality_context import (
-    context_for_recording, context_size, context_values, encode_context,
-    fit_context_schema, model_context_features,
+    context_for_recording, context_size, encode_context, fit_context_schema,
+    model_context_features, override_target_values,
 )
 from device_support import resolve_device
 from training_support import (
@@ -121,6 +122,30 @@ def classification_metrics(truth, predicted, class_names):
             'per_class': [{'class_id': index, 'class_name': name, 'precision': float(precision[index]),
                            'recall': float(recall[index]), 'f1': float(f1[index]), 'support': int(support[index])}
                           for index, name in enumerate(class_names)]}
+
+
+def confidence_calibration_metrics(truth, probabilities, bins=10):
+    """Measure confidence calibration without claiming that it is calibrated."""
+    truth = np.asarray(truth, dtype=np.int64)
+    probabilities = np.asarray(probabilities, dtype=np.float64)
+    if len(truth) == 0:
+        return {'sample_count': 0, 'expected_calibration_error': None, 'bins': []}
+    predicted = probabilities.argmax(axis=1)
+    confidence = probabilities.max(axis=1)
+    correctness = (predicted == truth).astype(np.float64)
+    entries = []
+    ece = 0.0
+    for lower, upper in zip(np.linspace(0., 1., bins, endpoint=False), np.linspace(0., 1., bins + 1)[1:]):
+        selected = (confidence >= lower) & (confidence <= upper if upper == 1. else confidence < upper)
+        if not selected.any():
+            continue
+        count = int(selected.sum())
+        mean_confidence = float(confidence[selected].mean())
+        accuracy = float(correctness[selected].mean())
+        ece += count / len(truth) * abs(mean_confidence - accuracy)
+        entries.append({'lower': float(lower), 'upper': float(upper), 'count': count,
+                        'confidence': mean_confidence, 'accuracy': accuracy})
+    return {'sample_count': int(len(truth)), 'expected_calibration_error': float(ece), 'bins': entries}
 
 
 def complete_metrics(metrics):
@@ -327,11 +352,13 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
         class_names = list(load_class_names(data_dir))
         rows = load_manifest(data_dir, valid_frames=valid_frames, csv_path=settings['csv'])
     context_schema = None
+    override_excluded = []
     if settings['with_context']:
         context_root = Path(settings['context_data_dir'])
         if not context_root.is_dir():
             raise FileNotFoundError(f'Context recording root not found: {context_root}')
         timelines = {}
+        eligible_rows = []
         for row in rows:
             recording = row['recording_id']
             if recording not in timelines:
@@ -339,18 +366,34 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
                 if not folder.is_dir() or Path(recording).parts != (recording,):
                     raise ValueError(f'No matching recording folder for context: {folder}')
                 timelines[recording] = context_for_recording(folder)
-            observed_context = timelines[recording].for_window(row['start_seconds'], row['end_seconds_exclusive'])
+            # Always keep a complete observed context for audit, but expose a
+            # target-free copy to the encoder.  In particular, AdjustmentPercent
+            # and adjusted RPM/feed are forbidden model features even when the
+            # override heads are disabled: otherwise the same target leaks into
+            # the quality head.
+            observed_context = timelines[recording].for_prediction_window(
+                row['start_seconds'], row['end_seconds_exclusive']
+            )
+            row['observed_context'] = deepcopy(observed_context)
+            row['context'] = model_context_features(observed_context)
             if settings['predict_overrides']:
-                values = context_values(observed_context)
-                targets = (values.get('spindle_adjustment_percent'), values.get('feed_adjustment_percent'))
+                # Preserve raw percentages here.  ``for_window`` uses the
+                # feature range (70..150), while the output contract is
+                # 0..150.  The target is never derived from another field.
+                values = override_target_values(observed_context)
+                targets = (
+                    values.get('spindle_override_percent'),
+                    values.get('feed_override_percent'),
+                )
                 if any(value is None or not np.isfinite(value) or not 0 <= value <= 150 for value in targets):
-                    raise ValueError(
-                        f"{row['sample_id']}: context must contain finite spindle/feed override targets in 0..150"
-                    )
+                    override_excluded.append({
+                        'sample_id': row['sample_id'],
+                        'reason': 'missing_or_invalid_override_target',
+                    })
+                    continue
                 row['override_targets'] = [float(targets[0]), float(targets[1])]
-                row['context'] = model_context_features(observed_context)
-            else:
-                row['context'] = observed_context
+            eligible_rows.append(row)
+        rows = eligible_rows
         train_contexts = [row['context'] for row in rows if row['split'] == 'train']
         if not any(train_contexts):
             raise ValueError('No usable CNC context found in the selected training windows')
@@ -367,6 +410,13 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
         raise ValueError(f'Configured classes missing from train.csv: {absent}')
     input_length = model_input_length(model_family, valid_frames=valid_frames)
     identity = data_identity(data_dir, rows, class_names, valid_frames)
+    summary_path = data_dir/'dataset_summary.json'
+    summary = json.loads(summary_path.read_text(encoding='utf-8-sig')) if summary_path.is_file() else {}
+    if not isinstance(summary, dict):
+        summary = {}
+    identity_bytes = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    dataset_version = str(summary.get('dataset_version') or
+                          'identity-sha256:' + hashlib.sha256(identity_bytes).hexdigest())
     if checkpoint is not None:
         if checkpoint.get('class_names') != class_names or checkpoint.get('num_classes') != len(class_names):
             raise ValueError('Resume class names, order or count differs from the selected quality targets')
@@ -390,11 +440,21 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
     if settings['epochs'] < completed_epoch:
         raise ValueError(f'Target --epochs must be at least completed epoch {completed_epoch}')
     metadata = {}
-    summary_path = data_dir/'dataset_summary.json'
+    if settings['predict_overrides']:
+        metadata['override_target_excluded_windows'] = len(override_excluded)
+        metadata['override_target_excluded_sample_ids'] = [
+            item['sample_id'] for item in override_excluded[:50]
+        ]
     if recorded_quality:
         metadata['synthetic_only'] = False
         metadata['label_semantics'] = 'Categories represent the recorded operator quality scores for machining windows.'
         metadata['label_mapping_authority'] = 'Recorded quality_score of original cutting windows in segments.csv'
+        metadata['quality_class_map'] = {
+            str(index): name for index, name in enumerate((
+                'Unclassified', 'Non-conforming', 'Deficient', 'Conforming',
+                'Good', 'Excellent', 'Off', 'Empty',
+            ))
+        }
     elif summary_path.is_file():
         summary = json.loads(summary_path.read_text(encoding='utf-8-sig'))
         for key in ('synthetic_only', 'label_semantics'):
@@ -405,7 +465,8 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
     if not recorded_quality:
         metadata['label_mapping_authority'] = 'Current labels.json and split CSV label/label_index; generation-time labels are not training targets'
     context_dim = context_size(context_schema) if context_schema is not None else 0
-    model_input = ('Full raw stereo waveform, synchronized CNC context, and two override regression targets'
+    model_input = ('Full raw stereo waveform and synchronized CNC context; outputs are quality classification '
+                   'plus spindle/feed override regression targets'
                    if settings['predict_overrides'] else
                    'Full raw stereo waveform and synchronized CNC context'
                    if context_dim else 'Full raw stereo waveform only; no label-generation parameters or metadata features')
@@ -455,6 +516,17 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
                  'checkpoint_epoch': epoch, 'scores_calibrated': False, 'device': str(device),
                  'context_schema': context_schema, 'quality_target': settings['quality_target'],
                  'predict_overrides': settings['predict_overrides'],
+                  'targets_trained': ['qualityClassification'] + (
+                      ['spindleOverridePercent', 'feedOverridePercent']
+                      if settings['predict_overrides'] else []
+                  ),
+                  'dataset_version': dataset_version,
+                  'dataset_manifest': 'data_manifest.json',
+                  'context_contract': 'rtsp_stream' if context_dim else None,
+                  'context_used': bool(context_dim),
+                  'override_outputs_available': bool(settings['predict_overrides']),
+                  'validated_with_real_data': False,
+                  'validated_for_real_machine_faults': False,
                  'resumed_from': str(resume_path) if resume_path else None, **metadata}
         value['training_state'] = None
         if with_training_state:
@@ -597,12 +669,22 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
         test_override_predictions = test_result[4] if settings['predict_overrides'] else None
         baseline_class = int(train_counts.argmax())
         majority = classification_metrics(test_truth, np.full(len(test_truth), baseline_class), class_names)
+        validation_calibration = confidence_calibration_metrics(
+            validation_result[1], validation_result[2]
+        )
+        test_calibration = confidence_calibration_metrics(test_truth, test_scores)
         metrics = {'task': 'classification', 'model_family': model_family, 'device': str(device), 'class_names': class_names,
                    'num_classes': len(class_names), 'evaluation_checkpoint': str(output/'best.pt'),
                    'evaluation_weights': 'validation-selected best', 'evaluation_epoch': best_epoch,
                    'best_validation_macro_f1': best_metric, 'completed_epoch': completed_epoch,
                    'epochs_this_invocation': completed_epoch-start_epoch, 'training_seconds': total_training_seconds,
                    'validation': validation_metrics, 'test': test_metrics,
+                   'calibration': {
+                       'method': 'none',
+                       'scores_calibrated': False,
+                       'validation': validation_calibration,
+                       'test': test_calibration,
+                   },
                    'majority_baseline': {'class_id': baseline_class, 'metrics': majority},
                    'sample_counts': {split: len(subset) for split, subset in subsets.items()},
                    'label_counts': {split: np.bincount([row['label_index'] for row in subset], minlength=len(class_names)).tolist()
@@ -616,6 +698,14 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
                    'predict_overrides': settings['predict_overrides'],
                    'test_selection_policy': 'Periodic test is observational only; best uses validation macro F1', **metadata}
         atomic_json(metrics, output/'metrics.json')
+        # A checkpoint is self-describing even when it is copied away from its
+        # run directory.  Keep the full report in the sidecar and a compact
+        # immutable copy in every final/best checkpoint.
+        for checkpoint_path in (output/'best.pt', output/'last.pt', output/'final.pt'):
+            if checkpoint_path.is_file():
+                checkpoint_value = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
+                checkpoint_value['metrics'] = metrics
+                atomic_torch_save(checkpoint_value, checkpoint_path)
         predictions = []
         for index, (source, truth, probabilities) in enumerate(zip(subsets['test'], test_truth, test_scores)):
             predicted = int(probabilities.argmax())

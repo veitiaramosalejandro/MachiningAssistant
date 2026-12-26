@@ -20,7 +20,15 @@ from torch.utils.data import Dataset
 from .active_dataset import LEGACY_DATA_DIR, resolve_dataset_dir
 
 
-CLASS_NAMES = ('Non-conforming', 'Deficient', 'Conforming', 'Good', 'Excellent')
+CLASS_NAMES = ('Non-conforming', 'Deficient', 'Conforming', 'Good', 'Excellent', 'Off', 'Empty')
+# The Analyzer contract uses the numeric enum below.  Keep the descriptive
+# names beside it for manifests and reports; recorded training may still expose
+# only the scores present in its immutable train split as model classes.
+RECORDED_QUALITY_CLASS_NAMES = (
+    'Unclassified', 'Non-conforming', 'Deficient', 'Conforming',
+    'Good', 'Excellent', 'Off', 'Empty',
+)
+RECORDED_QUALITY_SCORES = tuple(range(len(RECORDED_QUALITY_CLASS_NAMES)))
 VALID_FRAMES = 220500
 SAMPLE_RATE = 44100
 FS = SAMPLE_RATE
@@ -212,7 +220,6 @@ def load_recorded_quality(data_dir=None, valid_frames=VALID_FRAMES, *, csv_path=
                 raise ValueError(f'{csv_path}:{reader.line_num}: invalid split {split!r}')
             if ((row['is_full_segment'] or '').strip().lower() != 'true'
                     or (row['is_synthetic_signal'] or '').strip().lower() != 'false'
-                    or row['machine_state'] != 'machining'
                     or row['machine_state_status'] != 'annotated_constant'
                     or row['quality_status'] != 'annotated_constant'):
                 continue
@@ -225,6 +232,12 @@ def load_recorded_quality(data_dir=None, valid_frames=VALID_FRAMES, *, csv_path=
                 raise ValueError(f'{csv_path}:{reader.line_num}: quality_score must be numeric') from exc
             if not math.isfinite(score):
                 raise ValueError(f'{csv_path}:{reader.line_num}: quality_score must be finite')
+            if not score.is_integer() or int(score) not in RECORDED_QUALITY_SCORES:
+                raise ValueError(
+                    f'{csv_path}:{reader.line_num}: quality_score must be an integer in 0..7; '
+                    'the value is absent from train label space'
+                )
+            score = int(score)
             row['split'] = split
             selected[split].append((row, score))
 

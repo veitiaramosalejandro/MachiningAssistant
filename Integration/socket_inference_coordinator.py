@@ -10,9 +10,9 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import queue
 import threading
-from typing import Callable
+from typing import Any, Callable
 
-InferenceCallback = Callable[[str, bytes], None]
+InferenceCallback = Callable[[str, Any], None]
 
 
 class InferenceCoordinator:
@@ -28,7 +28,7 @@ class InferenceCoordinator:
         self._logger = logger or (lambda _message: None)
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="socket-inference")
         self._lock = threading.RLock()
-        self._queues: dict[str, queue.Queue[bytes | None]] = {}
+        self._queues: dict[str, queue.Queue[Any | None]] = {}
         self._closed_sessions: set[str] = set()
         self._closed = False
 
@@ -38,17 +38,20 @@ class InferenceCoordinator:
                 raise RuntimeError("inference coordinator is closed")
             if session_id in self._queues:
                 return
-            audio_queue: queue.Queue[bytes | None] = queue.Queue()
+            audio_queue: queue.Queue[Any | None] = queue.Queue()
             self._queues[session_id] = audio_queue
             self._executor.submit(self._run, session_id, audio_queue)
 
-    def enqueue(self, session_id: str, pcm: bytes) -> bool:
+    def enqueue(self, session_id: str, pcm: bytes, *, first_frame: int | None = None) -> bool:
         """Enqueue without waiting for model inference or disk I/O."""
         with self._lock:
             audio_queue = self._queues.get(session_id)
             if audio_queue is None or session_id in self._closed_sessions or self._closed:
                 return False
-            audio_queue.put_nowait(bytes(pcm))
+            item: Any = bytes(pcm) if first_frame is None else {
+                "pcm16le": bytes(pcm), "firstFrame": int(first_frame)
+            }
+            audio_queue.put_nowait(item)
             return True
 
     def queue_depth(self, session_id: str) -> int:
@@ -84,7 +87,7 @@ class InferenceCoordinator:
                     audio_queue.put_nowait(None)
         self._executor.shutdown(wait=wait, cancel_futures=not wait)
 
-    def _run(self, session_id: str, audio_queue: queue.Queue[bytes | None]) -> None:
+    def _run(self, session_id: str, audio_queue: queue.Queue[Any | None]) -> None:
         while True:
             pcm = audio_queue.get()
             try:

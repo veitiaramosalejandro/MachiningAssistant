@@ -211,7 +211,15 @@ class WavClassifier:
             recurrent_steps = (self.input_length+frame_size-1)//frame_size
             self.framing_metadata = {'lstm_frame_size': frame_size, 'recurrent_steps': recurrent_steps,
                                      'lstm_frame_padding_frames': recurrent_steps*frame_size-self.input_length}
-        self.label_metadata = {key: state[key] for key in ('label_semantics', 'synthetic_only', 'quality_target') if key in state}
+        self.label_metadata = {
+            key: state[key] for key in (
+                'label_semantics', 'synthetic_only', 'quality_target',
+                'dataset_version', 'targets_trained', 'context_contract',
+                'context_used', 'override_outputs_available',
+                'scores_calibrated', 'validated_for_real_machine_faults',
+                'validated_with_real_data', 'quality_class_map',
+            ) if key in state
+        }
 
     def predict_wav(self, path, context=None):
         wav_file = Path(path).expanduser().resolve()

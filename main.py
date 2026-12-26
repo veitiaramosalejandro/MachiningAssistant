@@ -123,6 +123,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--training-device", choices=("auto", "cpu", "cuda"), help="Device for automatic training")
     parser.add_argument("--training-with-context", action=argparse.BooleanOptionalAction, default=None,
                         help="Automatic training: include the recorded CNC context")
+    parser.add_argument("--training-predict-overrides", action=argparse.BooleanOptionalAction, default=None,
+                        help="Automatic training: add spindle/feed heads from observed targets")
     parser.add_argument("--training-min-labeled-windows", type=int,
                         help="Minimum eligible five-second windows before automatic training")
     parser.add_argument("--auto-train-on-stop", action=argparse.BooleanOptionalAction, default=None,
@@ -150,18 +152,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     args, extra_arguments = parser.parse_known_args(arguments)
     if args.mode == "monitor-socket":
-        if args.model not in ("cnn", "lstm"):
-            parser.error("monitor-socket requires --model cnn or --model lstm")
-        if args.checkpoint is None:
-            parser.error("monitor-socket requires --checkpoint")
+        if args.model not in (None, "cnn", "lstm"):
+            parser.error("monitor-socket --model must be cnn or lstm when a checkpoint is supplied")
+        if args.checkpoint is not None and args.model is None:
+            parser.error("monitor-socket requires --model when --checkpoint is supplied")
         if args.input_mode is not None or args.task not in (None, "classification"):
             parser.error("monitor-socket accepts a classification checkpoint and no --input-mode")
         if extra_arguments:
             parser.error(f"Unknown monitor-socket options: {' '.join(extra_arguments)}")
-        checkpoint = project_path(args.checkpoint)
-        if not checkpoint.is_file():
+        checkpoint = project_path(args.checkpoint) if args.checkpoint is not None else None
+        if checkpoint is not None and not checkpoint.is_file():
             parser.error(f"Checkpoint file not found: {checkpoint}")
-        socket_arguments = ["--model", args.model, "--checkpoint", str(checkpoint), "--device", args.device or "auto"]
+        socket_arguments = []
+        if args.model is not None:
+            socket_arguments.extend(["--model", args.model])
+        if checkpoint is not None:
+            socket_arguments.extend(["--checkpoint", str(checkpoint)])
+        socket_arguments.extend(["--device", args.device or "auto"])
         for option, value in (
             ("--host", args.host), ("--port", args.port), ("--certificate", args.certificate),
             ("--private-key", args.private_key), ("--training-root", args.training_root),
@@ -174,12 +181,13 @@ def main(argv: list[str] | None = None) -> int:
             if value is not None:
                 socket_arguments.extend([option, str(project_path(value) if option in ("--certificate", "--private-key", "--training-root", "--training-data-root") else value)])
         for option, value in (("--training-with-context", args.training_with_context),
+                              ("--training-predict-overrides", args.training_predict_overrides),
                               ("--auto-train-on-stop", args.auto_train_on_stop),
                               ("--auto-promote", args.auto_promote)):
             if value is not None:
                 socket_arguments.append(option if value else "--no-" + option[2:])
         from Integration.machining_monitor_socket import main as socket_main
-        print(f"Socket model: {args.model}; checkpoint: {checkpoint}", flush=True)
+        print(f"Socket model: {args.model or 'capture-only'}; checkpoint: {checkpoint or 'none'}", flush=True)
         return socket_main(socket_arguments)
     if args.threads is not None:
         # ``--threads`` predates monitor-socket and is forwarded to the

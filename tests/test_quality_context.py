@@ -10,6 +10,7 @@ from Dataset.Preprocessing.quality_context import (
     encode_context,
     fit_context_schema,
     model_context_features,
+    override_target_values,
     read_context_timeline,
 )
 
@@ -114,3 +115,11 @@ def test_model_context_features_remove_override_targets_and_derived_values():
     assert features['Parameters']['SpindleSpeed'] == {'ProgrammedRpm': 1700}
     assert features['Parameters']['FeedRate'] == {'ProgrammedMmPerMin': 1400}
     assert original['Parameters']['SpindleSpeed']['AdjustmentPercent'] == 79
+
+
+def test_override_targets_use_socket_output_range_not_feature_range():
+    context = _context(feed=64)
+    assert override_target_values(context) == {
+        'spindle_override_percent': 100.0,
+        'feed_override_percent': 64.0,
+    }

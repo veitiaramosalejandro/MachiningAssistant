@@ -2,7 +2,10 @@ import json
 
 import pytest
 
-from Integration.socket_training_bridge import WINDOW_BYTES, WINDOW_FRAMES, SAMPLE_RATE_HZ, SocketTrainingBridge
+from Integration.socket_training_bridge import (
+    WINDOW_BYTES, WINDOW_FRAMES, SAMPLE_RATE_HZ, SocketTrainingBridge,
+    _normalize_quality_classification,
+)
 from Integration.rtsp_cnc_metadata import build_stream_feature_vector
 
 
@@ -133,6 +136,81 @@ def test_quality_classification_is_not_a_training_label_when_ai_mode_is_not_one(
     assert bridge.status(session_id)["labeled_windows"] == 0
 
 
+def test_operator_quality_enum_accepts_all_contract_values():
+    for score in range(8):
+        _label, normalized_score, label_index = _normalize_quality_classification(score)
+        assert normalized_score == score
+        assert label_index >= 0
+
+
+def test_ai_mode_zero_does_not_buffer_or_persist_audio(tmp_path):
+    bridge = SocketTrainingBridge(tmp_path, lambda _message: None)
+    session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
+    bridge.on_start({
+        "sessionId": session_id,
+        "url": "rtsp://127.0.0.1:8555/audio",
+        "origin": "Driver",
+        "aiMode": 0,
+    })
+    bridge.on_audio({"sessionId": session_id, "pcm16le": b"\x00" * WINDOW_BYTES})
+    status = bridge.status(session_id)
+    assert status["audio_chunks"] == 0
+    assert status["audio_windows"] == 0
+    assert not (tmp_path / session_id / "aligned_training.jsonl").exists()
+
+
+def test_production_bridge_requires_model_only_for_inference_mode(tmp_path):
+    bridge = SocketTrainingBridge(tmp_path, lambda _message: None, require_inference_model=True)
+    session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
+    bridge.on_start({
+        "sessionId": session_id,
+        "url": "rtsp://127.0.0.1:8555/audio",
+        "origin": "Driver",
+        "aiMode": 1,
+    })
+    with pytest.raises(ValueError, match="aiMode=2"):
+        bridge.on_start({
+            "sessionId": "78cdc893-6213-49bd-b15a-8dfb5961437e",
+            "url": "rtsp://127.0.0.1:8555/audio",
+            "origin": "Driver",
+            "aiMode": 2,
+        })
+
+
+def test_missing_context_is_recorded_as_a_discarded_training_window(tmp_path):
+    bridge = SocketTrainingBridge(tmp_path, lambda _message: None)
+    session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
+    bridge.on_start({
+        "sessionId": session_id,
+        "url": "rtsp://127.0.0.1:8555/audio",
+        "origin": "Driver",
+        "aiMode": 1,
+    })
+    bridge.on_data({
+        "sessionId": session_id, "sequence": 1, "kind": "context",
+        "data": {"qualityClassification": 4}, "positionSeconds": 0, "aiMode": 1,
+    })
+    bridge.on_audio({"sessionId": session_id, "pcm16le": b"\x00" * WINDOW_BYTES})
+    row = json.loads((tmp_path / session_id / "aligned_training.jsonl").read_text())
+    assert row["training_eligible"] is False
+    assert row["discard_reason"] == "missing_or_unaligned_context"
+
+
+def test_audio_source_discontinuity_discards_incomplete_tail(tmp_path):
+    bridge = SocketTrainingBridge(tmp_path, lambda _message: None)
+    session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
+    bridge.on_start({
+        "sessionId": session_id,
+        "url": "rtsp://127.0.0.1:8555/audio",
+        "origin": "Driver",
+        "aiMode": 1,
+    })
+    partial = b"\x00" * (SAMPLE_RATE_HZ * 2 * 2 * 2)
+    bridge.on_audio({"sessionId": session_id, "pcm16le": partial, "firstFrame": 0})
+    bridge.on_audio({"sessionId": session_id, "pcm16le": partial, "firstFrame": SAMPLE_RATE_HZ * 3})
+    assert bridge.status(session_id)["audio_alignment_discarded_chunks"] == 1
+
+
 def test_invalid_quality_classification_is_rejected(tmp_path):
     bridge = SocketTrainingBridge(tmp_path, lambda _message: None)
     session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
@@ -257,6 +335,31 @@ def test_socket_bridge_runs_loaded_classifier_for_each_complete_window(tmp_path)
     assert row["model_family"] == "CNN1D-VAE"
     assert row["input_mode"] == "machining_monitor_socket"
     assert bridge.status(session_id)["predictions"] == 1
+    bridge.close(wait=True)
+
+
+def test_quality_only_predictor_never_publishes_override_values(tmp_path):
+    results = []
+
+    class QualityOnlyPredictor(_FakeSocketPredictor):
+        predict_overrides = False
+
+        def predict_pcm(self, pcm, *, sample_rate, context=None):
+            result = super().predict_pcm(pcm, sample_rate=sample_rate, context=context)
+            result["spindle_override_percent"] = 80.0
+            result["feed_override_percent"] = 80.0
+            return result
+
+    bridge = SocketTrainingBridge(
+        tmp_path, lambda _message: None, predictor=QualityOnlyPredictor(), result_callback=results.append
+    )
+    session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
+    bridge.on_start({"sessionId": session_id, "url": "rtsp://127.0.0.1:8555/audio", "aiMode": 2})
+    bridge.on_audio({"sessionId": session_id, "pcm16le": b"\x00" * WINDOW_BYTES})
+    bridge.wait_for_response_idle(session_id)
+    assert results[0]["spindleOverridePercent"] is None
+    assert results[0]["feedOverridePercent"] is None
+    assert results[0]["overrideOutputsAvailable"] is False
     bridge.close(wait=True)
 
 

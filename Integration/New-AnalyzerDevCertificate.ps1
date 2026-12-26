@@ -9,7 +9,8 @@ New-Item -ItemType Directory -Path $output -Force | Out-Null
 $dnsNames = @(
     $CommonName,
     "localhost",
-    "PCDEV17"
+    "PCDEV17",
+    "host.docker.internal"
 ) | Select-Object -Unique
 $ipNames = @("127.0.0.1", "172.16.10.136", "172.16.10.137")
 $subjectAlternativeNameExtension = "2.5.29.17={text}" +

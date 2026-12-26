@@ -152,6 +152,24 @@ def test_dispatch_rejects_embedded_rtsp_credentials():
     asyncio.run(scenario())
 
 
+def test_ai_mode_zero_registers_without_starting_rtsp_worker():
+    async def scenario():
+        session_id = str(uuid4())
+        server = MachiningMonitorSocketServer(
+            certificate_file="unused-for-dispatch-test.pem",
+            ffmpeg="__missing_ffmpeg__",
+            on_start=lambda _payload: "accepted",
+        )
+        response = await server._dispatch("analysis.start", {
+            **_start_payload(session_id), "aiMode": 0, "waitForAudio": True,
+        })
+        assert response["state"] == "accepted"
+        assert server._sessions[session_id].audio is None
+        await server._dispatch("analysis.stop", {"sessionId": session_id})
+
+    asyncio.run(scenario())
+
+
 class _MemoryWriter:
     def __init__(self):
         self.data = bytearray()
@@ -319,4 +337,25 @@ def test_handler_error_is_logged_without_secrets():
         await server.stop()
 
     asyncio.run(scenario([]))
+
+
+def test_async_result_reuses_last_session_request_id():
+    async def scenario():
+        session_id = str(uuid4())
+        request_id = str(uuid4())
+        server = MachiningMonitorSocketServer(certificate_file="unused-for-dispatch-test.pem")
+        await server._dispatch("analysis.start", {**_start_payload(session_id), "aiMode": 0})
+        writer = _MemoryWriter()
+        server._session_writers[session_id] = writer
+        server._sessions[session_id].last_request_id = request_id
+        await server._publish_result({"sessionId": session_id, "predictedClassIndex": 2})
+        reader = asyncio.StreamReader()
+        reader.feed_data(bytes(writer.data)); reader.feed_eof()
+        message = await read_message(reader)
+        assert message["type"] == "analysis.result"
+        assert message["requestId"] == request_id
+        assert message["payload"]["requestId"] == request_id
+        await server._dispatch("analysis.stop", {"sessionId": session_id})
+
+    asyncio.run(scenario())
 

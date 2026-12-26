@@ -22,6 +22,7 @@ from typing import Any, Callable
 import numpy as np
 
 from Dataset.Preprocessing.quality_context import ContextTimeline
+from Dataset.Preprocessing.fourclass_data import RECORDED_QUALITY_CLASS_NAMES
 from classification_streaming import StreamingClassifier
 from Integration.rtsp_cnc_metadata import STREAM_FEATURE_NAMES, build_stream_feature_vector
 from Integration.socket_inference_coordinator import InferenceCoordinator
@@ -34,46 +35,72 @@ WINDOW_FRAMES = SAMPLE_RATE_HZ * 5
 WINDOW_BYTES = WINDOW_FRAMES * CHANNELS * SAMPLE_BYTES
 MIN_TRAINING_SECONDS = 600
 MINIMUM_LABELED_WINDOWS = MIN_TRAINING_SECONDS // 5
-MODEL_CLASS_NAMES = ("excellent", "good", "sufficient", "bad", "very_bad", "broken")
+MODEL_CLASS_NAMES = tuple(str(index) for index in range(8))
 
 # Ground-truth labels received in the CNC context for an ``aiMode=1``
 # learning session.  The score is the operator/API value; ``label_index`` is
 # the zero-based target expected by RawFourClassDataset.
 QUALITY_CLASSIFICATION_TO_SCORE = {
+    "UNCLASSIFIED": 0,
     "NON-COMPLIANT": 1,
+    "NONCONFORMING": 1,
+    "NON-CONFORMING": 1,
     "POOR": 2,
+    "DEFICIENT": 2,
     "COMPLIANT": 3,
+    "CONFORMING": 3,
     "GOOD": 4,
     "EXCELLENT": 5,
+    "OFF": 6,
+    "EMPTY": 7,
 }
 QUALITY_SCORE_TO_DATASET_LABEL = {
+    0: "Unclassified",
     1: "Non-conforming",
     2: "Deficient",
     3: "Conforming",
     4: "Good",
     5: "Excellent",
+    6: "Off",
+    7: "Empty",
 }
 
 
 def _normalize_quality_classification(value: Any) -> tuple[str, int, int]:
-    """Return canonical label, operator score, and dataset label index."""
+    """Return canonical label, operator score, and dataset label index.
+
+    The value is the operator's 0..7 enum, not a model prediction.  Numeric
+    scores remain numeric in the persisted annotation so the audit trail cannot
+    confuse an observed target with a display name.
+    """
     if isinstance(value, bool):
-        raise ValueError("qualityClassification must be one of the defined labels or scores 1..5")
+        raise ValueError("qualityClassification must be one of the defined labels or scores 0..7")
     if isinstance(value, int):
         score = value
         if score not in QUALITY_SCORE_TO_DATASET_LABEL:
-            raise ValueError("qualityClassification score must be an integer between 1 and 5")
-        label = next(name for name, item in QUALITY_CLASSIFICATION_TO_SCORE.items() if item == score)
+            raise ValueError("qualityClassification score must be an integer between 0 and 7")
+        label = {
+            0: "UNCLASSIFIED", 1: "NON-COMPLIANT", 2: "DEFICIENT", 3: "COMPLIANT",
+            4: "GOOD", 5: "EXCELLENT", 6: "OFF", 7: "EMPTY",
+        }[score]
     elif isinstance(value, str):
-        label = value.strip().upper().replace("_", "-")
+        label = value.strip().upper().replace("_", "-").replace("NON-CONFORMING", "NON-COMPLIANT")
         if label not in QUALITY_CLASSIFICATION_TO_SCORE:
             raise ValueError(
-                "qualityClassification must be NON-COMPLIANT, POOR, COMPLIANT, GOOD, or EXCELLENT"
+                "qualityClassification must be one of the Analyzer labels or an integer score 0..7"
             )
         score = QUALITY_CLASSIFICATION_TO_SCORE[label]
+        label = {
+            0: "UNCLASSIFIED", 1: "NON-COMPLIANT", 2: "DEFICIENT", 3: "COMPLIANT",
+            4: "GOOD", 5: "EXCELLENT", 6: "OFF", 7: "EMPTY",
+        }[score]
     else:
-        raise ValueError("qualityClassification must be a label or integer score")
-    return label, score, score - 1
+        raise ValueError("qualityClassification must be a label or integer score in 0..7")
+    # Keep the historical 1..5 dataset index for existing exports.  The newly
+    # explicit enum values 0, 6 and 7 retain their numeric index because they
+    # do not have a legacy five-grade offset.
+    label_index = score - 1 if 1 <= score <= 5 else score
+    return label, score, label_index
 
 
 def _quality_from_context(raw_context: object) -> tuple[str, int, int] | None:
@@ -99,6 +126,9 @@ def _checkpoint_contract() -> dict[str, Any]:
         "context_dim": len(STREAM_FEATURE_NAMES),
         "context_features": list(STREAM_FEATURE_NAMES),
         "class_names": list(MODEL_CLASS_NAMES),
+        "quality_class_map": {
+            str(index): name for index, name in enumerate(RECORDED_QUALITY_CLASS_NAMES)
+        },
         "output_fields": [
             "qualityClassification",
             "spindleOverridePercent",
@@ -255,6 +285,7 @@ class SocketTrainingBridge:
         training_coordinator: Any | None = None,
         inference_coordinator: InferenceCoordinator | None = None,
         minimum_labeled_windows: int = MINIMUM_LABELED_WINDOWS,
+        require_inference_model: bool = False,
     ) -> None:
         if predictor is not None and (model is not None or checkpoint is not None):
             raise ValueError("Use predictor or model/checkpoint, not both")
@@ -275,6 +306,7 @@ class SocketTrainingBridge:
         if minimum_labeled_windows < 1:
             raise ValueError("minimum_labeled_windows must be positive")
         self.minimum_labeled_windows = minimum_labeled_windows
+        self.require_inference_model = bool(require_inference_model)
         if self.checkpoint is not None and not self.checkpoint.is_file():
             raise FileNotFoundError(f"Checkpoint file not found: {self.checkpoint}")
         if predictor is not None:
@@ -291,10 +323,25 @@ class SocketTrainingBridge:
                 raise ValueError("Socket model must consume 44100 Hz audio")
             if getattr(self.predictor, "valid_frames", WINDOW_FRAMES) != WINDOW_FRAMES:
                 raise ValueError("Socket model must consume complete five-second windows")
-            if (model is not None or checkpoint is not None) and not getattr(self.predictor, "predict_overrides", False):
+            # Quality-only checkpoints are valid.  Override fields are emitted
+            # as null and explicitly marked unavailable; a checkpoint may only
+            # expose them when it was trained with observed override targets.
+            declared_overrides = getattr(self.predictor, "predict_overrides", None)
+            self.override_outputs_available = (
+                bool(declared_overrides) if declared_overrides is not None else None
+            )
+            label_metadata = getattr(self.predictor, "label_metadata", {}) or {}
+            if label_metadata.get("synthetic_only") is True:
                 raise ValueError(
-                    "Socket aiMode=2 requires a multitask checkpoint with quality and override outputs"
+                    "Synthetic/demo checkpoints are compatibility-only and cannot run in monitor-socket production mode"
                 )
+            self.diagnostic_only = not (
+                label_metadata.get("scores_calibrated") is True
+                and label_metadata.get("validated_with_real_data") is True
+            )
+        else:
+            self.override_outputs_available = False
+            self.diagnostic_only = True
         self._lock = threading.RLock()
         self._sessions: dict[str, dict[str, Any]] = {}
         self._initial_context_payloads: dict[str, dict[str, str]] = {}
@@ -404,6 +451,8 @@ class SocketTrainingBridge:
 
     def on_start(self, payload: dict[str, Any]) -> str:
         session_id = str(payload["sessionId"])
+        if int(payload.get("aiMode", 1)) == 2 and self.require_inference_model and self.predictor is None:
+            raise ValueError("aiMode=2 requires a non-synthetic classification checkpoint")
         with self._lock:
             if session_id in self._sessions:
                 return "accepted"
@@ -430,11 +479,11 @@ class SocketTrainingBridge:
                 "execution_id": payload.get("executionId"),
                 "rtsp_url": self._redact_url(str(payload["url"])),
                 "transport": self.transport,
-                "ai_mode": int(payload.get("aiMode", 0)),
-                "learning_session": int(payload.get("aiMode", 0)) == 1,
+                "ai_mode": int(payload.get("aiMode", 1)),
+                "learning_session": int(payload.get("aiMode", 1)) == 1,
                 "model_family": "CNN1D-VAE",
                 "training_policy": "continuous_capture_then_batch",
-                "training_state": "not_started" if int(payload.get("aiMode", 0)) == 1 else "not_applicable",
+                "training_state": "not_started" if int(payload.get("aiMode", 1)) == 1 else "not_applicable",
                 "training_message": None,
                 "training_job_id": None,
                 "min_training_seconds": MIN_TRAINING_SECONDS,
@@ -456,6 +505,7 @@ class SocketTrainingBridge:
                 "context_output": str(session_dir / "contexts.jsonl"),
                 "latest_context": None,
                 "latest_context_error": None,
+                "latest_model_context_error": None,
                 "latest_raw_context": None,
                 "latest_quality_classification": None,
                 "latest_quality_score": None,
@@ -484,14 +534,19 @@ class SocketTrainingBridge:
                 "predictions": 0,
                 "last_prediction": None,
                 "model_error": None,
-                "response_state": "not_started" if int(payload.get("aiMode", 0)) == 2 else "not_applicable",
+                "response_state": "not_started" if int(payload.get("aiMode", 1)) == 2 else "not_applicable",
                 "response_chunks_enqueued": 0,
                 "response_chunks_processed": 0,
                 "response_queue_depth": 0,
                 "pending_audio": bytearray(),
+                "pending_audio_start_frame": None,
+                "audio_alignment_discarded_chunks": 0,
                 "_model_contexts": [],
                 "_stream_contexts": [],
                 "_model_streamer": None,
+                "diagnostic_only": self.diagnostic_only,
+                "override_outputs_available": self.override_outputs_available,
+                "model_context_alignment": "not_started",
             }
             if self.predictor is not None:
                 job["model_id"] = self.model_id
@@ -556,11 +611,11 @@ class SocketTrainingBridge:
             "execution_id": expected["execution_id"],
             "rtsp_url": expected["rtsp_url"],
             "transport": self.transport,
-            "ai_mode": int(payload.get("aiMode", job.get("ai_mode", 0))),
-            "learning_session": int(payload.get("aiMode", job.get("ai_mode", 0))) == 1,
+            "ai_mode": int(payload.get("aiMode", job.get("ai_mode", 1))),
+            "learning_session": int(payload.get("aiMode", job.get("ai_mode", 1))) == 1,
             "training_state": job.get(
                 "training_state",
-                "not_started" if int(payload.get("aiMode", job.get("ai_mode", 0))) == 1 else "not_applicable",
+                "not_started" if int(payload.get("aiMode", job.get("ai_mode", 1))) == 1 else "not_applicable",
             ),
             "training_message": job.get("training_message"),
             "training_job_id": job.get("training_job_id"),
@@ -581,8 +636,10 @@ class SocketTrainingBridge:
             "latest_quality_score": job.get("latest_quality_score"),
             "latest_quality_label_index": job.get("latest_quality_label_index"),
             "quality_classification_error": job.get("quality_classification_error"),
+            "latest_model_context_error": job.get("latest_model_context_error"),
             "_quality_annotations": [],
             "pending_audio": bytearray(),
+            "pending_audio_start_frame": None,
             "metadata_status": "starting",
             "metadata_return_code": None,
             "stop_received": False,
@@ -590,10 +647,15 @@ class SocketTrainingBridge:
             "_model_contexts": [],
             "_stream_contexts": [],
             "_model_streamer": None,
-            "response_state": "not_started" if int(payload.get("aiMode", job.get("ai_mode", 0))) == 2 else "not_applicable",
+            "response_state": "not_started" if int(payload.get("aiMode", job.get("ai_mode", 1))) == 2 else "not_applicable",
             "response_chunks_enqueued": 0,
             "response_chunks_processed": 0,
             "response_queue_depth": 0,
+            "diagnostic_only": job.get("diagnostic_only", self.diagnostic_only),
+            "override_outputs_available": job.get(
+                "override_outputs_available", self.override_outputs_available
+            ),
+            "model_context_alignment": "not_started",
         })
         job.pop("stopped_at", None)
         job["_model_streamer"] = (
@@ -701,13 +763,19 @@ class SocketTrainingBridge:
                     and math.isfinite(float(position))
                     and float(position) >= 0
                 ):
-                    # Keep the model context even when the independent RTSP
-                    # feature contract is incomplete. The two contracts are
-                    # intentionally validated separately.
-                    job["_model_contexts"].append({
-                        "position_seconds": float(position),
-                        "context": _model_context_from_socket_context(raw_context),
-                    })
+                    # Preserve the raw payload regardless of feature validity.
+                    # A malformed/incomplete context is recorded as a reason
+                    # for rejecting the aligned window; no value is invented.
+                    try:
+                        model_context = _model_context_from_socket_context(raw_context)
+                    except (TypeError, ValueError) as exc:
+                        job["latest_model_context_error"] = str(exc)
+                    else:
+                        job["latest_model_context_error"] = None
+                        job["_model_contexts"].append({
+                            "position_seconds": float(position),
+                            "context": model_context,
+                        })
                 try:
                     context = _stream_context_from_socket_context(
                         raw_context, session_id=session_id, sequence=int(payload["sequence"])
@@ -735,7 +803,7 @@ class SocketTrainingBridge:
             self._write_status(job)
         return "dataAccepted"
 
-    def _process_inference_chunk(self, session_id: str, pcm: bytes) -> None:
+    def _process_inference_chunk(self, session_id: str, item: Any) -> None:
         """Run one queued audio chunk outside the socket reception path."""
         with self._lock:
             job = self._sessions.get(session_id)
@@ -746,12 +814,32 @@ class SocketTrainingBridge:
                 return
 
         try:
+            if isinstance(item, dict):
+                pcm = item.get("pcm16le")
+                first_frame = item.get("firstFrame")
+            else:
+                pcm = item
+                first_frame = None
+            if not isinstance(pcm, (bytes, bytearray, memoryview)):
+                raise ValueError("socket inference item has no pcm16le bytes")
             values = np.frombuffer(pcm, dtype="<i2")
             if values.size % CHANNELS:
                 raise ValueError("socket audio chunk is not an integral number of stereo frames")
-            model_results = model_streamer.push(
-                values.reshape(-1, CHANNELS), sample_rate=SAMPLE_RATE_HZ
-            )
+            try:
+                model_results = model_streamer.push(
+                    values.reshape(-1, CHANNELS), sample_rate=SAMPLE_RATE_HZ,
+                    first_frame=first_frame,
+                )
+            except ValueError as exc:
+                if "audio frame discontinuity" not in str(exc):
+                    raise
+                # A reconnect starts a new audio timeline.  Never join its
+                # samples to an incomplete inference window from the old one.
+                model_streamer.reset()
+                model_results = model_streamer.push(
+                    values.reshape(-1, CHANNELS), sample_rate=SAMPLE_RATE_HZ,
+                    first_frame=first_frame,
+                )
             with self._lock:
                 job = self._sessions.get(session_id)
                 if job is None:
@@ -773,6 +861,8 @@ class SocketTrainingBridge:
                         if getattr(self.predictor, "context_schema", None)
                         else "not_used_by_checkpoint"
                     ),
+                    "override_outputs_available": self.override_outputs_available,
+                    "diagnostic_only": self.diagnostic_only,
                 }
                 with self._lock:
                     job = self._sessions.get(session_id)
@@ -785,21 +875,61 @@ class SocketTrainingBridge:
                     job["response_state"] = "running"
                     self._write_status(job)
                 if self.result_callback is not None:
+                    quality_classification = prediction.get("quality_classification")
+                    if quality_classification is None:
+                        quality_classification = prediction.get("predicted_class_index")
+                    start_seconds = prediction.get("start_s")
+                    end_seconds = prediction.get("end_s")
                     self.result_callback({
                         "sessionId": session_id,
                         "state": "result",
-                        "startSeconds": prediction.get("start_s"),
-                        "endSeconds": prediction.get("end_s"),
+                        "startSeconds": start_seconds,
+                        "endSeconds": end_seconds,
+                        "firstFrame": (
+                            int(round(float(start_seconds) * SAMPLE_RATE_HZ))
+                            if isinstance(start_seconds, (int, float)) else None
+                        ),
+                        "endFrame": (
+                            int(round(float(end_seconds) * SAMPLE_RATE_HZ))
+                            if isinstance(end_seconds, (int, float)) else None
+                        ),
                         "predictedClassIndex": prediction.get("predicted_class_index"),
                         "predictedLabel": prediction.get("predicted_label"),
-                        "qualityClassification": prediction.get("quality_classification"),
-                        "spindleOverridePercent": prediction.get("spindle_override_percent"),
-                        "feedOverridePercent": prediction.get("feed_override_percent"),
+                        "qualityClassification": quality_classification,
+                        "spindleOverridePercent": (
+                            prediction.get("spindle_override_percent")
+                            if self.override_outputs_available is not False else None
+                        ),
+                        "feedOverridePercent": (
+                            prediction.get("feed_override_percent")
+                            if self.override_outputs_available is not False else None
+                        ),
                         "confidence": prediction.get("confidence"),
                         "classProbabilities": prediction.get("class_probabilities", {}),
                         "modelId": prediction.get("model_id"),
                         "modelFamily": prediction.get("model_family"),
                         "contextAlignment": prediction.get("context_alignment"),
+                        "contextAlignmentComplete": bool(
+                            prediction.get("context_used")
+                            and prediction.get("context_snapshot_available")
+                        ),
+                        "queueDepth": self.inference_coordinator.queue_depth(session_id),
+                        "dataQuality": {
+                            "audioComplete": True,
+                            "sampleRateHz": SAMPLE_RATE_HZ,
+                            "channels": CHANNELS,
+                            "windowFrames": WINDOW_FRAMES,
+                            "contextUsed": bool(prediction.get("context_used")),
+                            "contextSnapshotAvailable": bool(
+                                prediction.get("context_snapshot_available")
+                            ),
+                            "confidenceCalibrated": not bool(
+                                prediction.get("confidence_uncalibrated", True)
+                            ),
+                        },
+                        "overrideOutputsAvailable": self.override_outputs_available is not False,
+                        "diagnosticOnly": self.diagnostic_only,
+                        "predictionPolicy": "shadow" if self.diagnostic_only else "validated",
                     })
         except Exception as exc:
             with self._lock:
@@ -815,25 +945,64 @@ class SocketTrainingBridge:
         pcm = chunk.get("pcm16le")
         if not isinstance(pcm, (bytes, bytearray, memoryview)):
             raise ValueError("socket audio chunk must contain pcm16le bytes")
+        if chunk.get("sampleRateHz", SAMPLE_RATE_HZ) != SAMPLE_RATE_HZ:
+            raise ValueError("socket audio must be 44100 Hz; no resampling is performed")
+        if chunk.get("channelCount", CHANNELS) != CHANNELS:
+            raise ValueError("socket audio must be stereo; no channel conversion is performed")
+        if len(pcm) % (CHANNELS * SAMPLE_BYTES):
+            raise ValueError("socket audio chunk contains an incomplete stereo PCM frame")
         with self._lock:
             job = self._sessions.get(session_id)
             if job is None:
                 return
             if job.get("stop_received") or job.get("stopped_at"):
                 return
+            if int(job.get("ai_mode", 0)) == 0:
+                # aiMode=None is a registration-only session.  Do not buffer,
+                # persist or enqueue audio for the model in this mode.
+                job["status"] = "registered"
+                self._write_status(job)
+                return
             pending: bytearray = job["pending_audio"]
+            first_frame = chunk.get("firstFrame")
+            if (
+                isinstance(first_frame, bool)
+                or not isinstance(first_frame, int)
+                or first_frame < 0
+            ):
+                first_frame = None
+            pending_frames = len(pending) // (CHANNELS * SAMPLE_BYTES)
+            expected_frame = (
+                job.get("pending_audio_start_frame") + pending_frames
+                if job.get("pending_audio_start_frame") is not None else None
+            )
+            if first_frame is not None and expected_frame is not None and first_frame != expected_frame:
+                # Do not join audio across a source discontinuity/reconnect.
+                # The incomplete tail is explicitly discarded and audited.
+                pending.clear()
+                job["pending_audio_start_frame"] = None
+                job["audio_alignment_discarded_chunks"] = int(
+                    job.get("audio_alignment_discarded_chunks", 0)
+                ) + 1
+            if not pending and first_frame is not None:
+                job["pending_audio_start_frame"] = first_frame
             pending.extend(bytes(pcm))
             job["audio_chunks"] = int(job["audio_chunks"]) + 1
             job["audio_bytes_received"] = int(job["audio_bytes_received"]) + len(pcm)
             if int(job.get("ai_mode", 0)) == 2 and job.get("_model_streamer") is not None:
-                if self.inference_coordinator.enqueue(session_id, bytes(pcm)):
+                if self.inference_coordinator.enqueue(
+                    session_id, bytes(pcm), first_frame=first_frame
+                ):
                     job["response_chunks_enqueued"] = int(job.get("response_chunks_enqueued", 0)) + 1
                     job["response_queue_depth"] = self.inference_coordinator.queue_depth(session_id)
             while len(pending) >= WINDOW_BYTES:
                 payload = bytes(pending[:WINDOW_BYTES])
                 del pending[:WINDOW_BYTES]
                 index = int(job["audio_windows"])
-                start_frame = index * WINDOW_FRAMES
+                start_frame = job.get("pending_audio_start_frame")
+                if start_frame is None:
+                    start_frame = index * WINDOW_FRAMES
+                start_frame = int(start_frame)
                 start_seconds = start_frame / SAMPLE_RATE_HZ
                 end_seconds = start_seconds + 5.0
                 wav_path = Path(job["audio_windows_output"]) / f"window_{index:06d}_{start_seconds:.3f}_{end_seconds:.3f}.wav"
@@ -849,11 +1018,16 @@ class SocketTrainingBridge:
                 quality_annotation, quality_status = self._quality_for_window(
                     job, start_seconds, end_seconds
                 )
+                context_alignment_complete = bool(model_context)
                 training_eligible = (
                     quality_status == "eligible"
-                    and bool(model_context or context)
+                    and context_alignment_complete
                     and job.get("ai_mode") == 1
                 )
+                if quality_status == "eligible" and not context_alignment_complete:
+                    training_label_status = "missing_or_unaligned_context"
+                else:
+                    training_label_status = quality_status
                 row = {
                     "window_start_seconds": start_seconds,
                     "window_end_seconds": end_seconds,
@@ -862,6 +1036,10 @@ class SocketTrainingBridge:
                     "model_context": model_context,
                     "source_context": job.get("latest_raw_context"),
                     "context_error": job.get("latest_context_error") if context is None else None,
+                    "model_context_error": (
+                        job.get("latest_model_context_error") if not context_alignment_complete else None
+                    ),
+                    "context_alignment_complete": context_alignment_complete,
                     "events": list(job.get("latest_events", [])),
                     "context_position_seconds": job.get("latest_context_position_seconds"),
                     "session_id": session_id,
@@ -880,12 +1058,17 @@ class SocketTrainingBridge:
                         quality_annotation["quality_label_index"]
                         if quality_annotation is not None else None
                     ),
-                    "training_label_status": quality_status,
+                    "training_label_status": training_label_status,
                     "training_eligible": training_eligible,
+                    "discard_reason": None if training_eligible else training_label_status,
                 }
                 _json_line(Path(job["aligned_training_output"]), row)
                 job["audio_windows"] = index + 1
                 job["audio_frames"] = int(job["audio_frames"]) + WINDOW_FRAMES
+                remaining_frames = len(pending) // (CHANNELS * SAMPLE_BYTES)
+                job["pending_audio_start_frame"] = (
+                    start_frame + WINDOW_FRAMES if remaining_frames else None
+                )
                 job["observed_windows"] = int(job["observed_windows"]) + 1
                 if training_eligible:
                     job["labeled_windows"] = int(job["labeled_windows"]) + 1
@@ -960,11 +1143,15 @@ class SocketTrainingBridge:
             raise ValueError("promoted checkpoint must consume 44100 Hz audio")
         if getattr(predictor, "valid_frames", WINDOW_FRAMES) != WINDOW_FRAMES:
             raise ValueError("promoted checkpoint must consume complete five-second windows")
-        if not getattr(predictor, "predict_overrides", False):
-            raise ValueError("promoted checkpoint must provide quality and spindle/feed override outputs")
         with self._lock:
             self.predictor = predictor
             self.checkpoint = checkpoint
+            self.override_outputs_available = bool(getattr(predictor, "predict_overrides", False))
+            label_metadata = getattr(predictor, "label_metadata", {}) or {}
+            self.diagnostic_only = not (
+                label_metadata.get("scores_calibrated") is True
+                and label_metadata.get("validated_with_real_data") is True
+            )
 
     def status(self, session_id: str) -> dict[str, Any]:
         with self._lock:
