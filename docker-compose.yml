@@ -105,7 +105,9 @@ services:
       SERVICE_ROLE: inference
       MODEL_NAME: ${MODEL_NAME:-cnn}
       INFERENCE_CHECKPOINT: ${INFERENCE_CHECKPOINT:-}
-      MODEL_MANIFEST: /app/models/current.json
+      MACHINING_CHECKPOINT: ${MACHINING_CHECKPOINT:-}
+      INFERENCE_BOOTSTRAP_ROOT: /app/runs/rtsp/training_data
+      MODEL_MANIFEST: ${MODEL_MANIFEST:-/app/models/current.json}
       INFERENCE_SESSION_ROOT: /app/runs/rtsp/inference_sessions
       MACHINING_DEVICE: ${MACHINING_DEVICE:-cpu}
       INFERENCE_PORT: 7552

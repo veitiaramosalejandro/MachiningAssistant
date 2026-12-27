@@ -346,7 +346,16 @@ class SocketTrainingBridge:
         elif model is not None and self.checkpoint is not None:
             from model_registry import load_runtime
 
-            runtime = load_runtime(model, self.checkpoint, "classification", device=device)
+            # The bridge creates the real session-bound provider when the
+            # stream starts.  A placeholder is needed only while the registry
+            # validates/loads a context-aware checkpoint.
+            runtime = load_runtime(
+                model,
+                self.checkpoint,
+                "classification",
+                device=device,
+                context_provider=lambda _start, _end: {},
+            )
             self.predictor = runtime.engine
         else:
             self.predictor = None
@@ -1206,7 +1215,13 @@ class SocketTrainingBridge:
             raise ValueError("a loaded CNN model and a valid checkpoint are required for promotion")
         from model_registry import load_runtime
 
-        runtime = load_runtime(self.model_id, checkpoint, "classification", device=self.device)
+        runtime = load_runtime(
+            self.model_id,
+            checkpoint,
+            "classification",
+            device=self.device,
+            context_provider=lambda _start, _end: {},
+        )
         predictor = runtime.engine
         if getattr(predictor, "sample_rate", SAMPLE_RATE_HZ) != SAMPLE_RATE_HZ:
             raise ValueError("promoted checkpoint must consume 44100 Hz audio")

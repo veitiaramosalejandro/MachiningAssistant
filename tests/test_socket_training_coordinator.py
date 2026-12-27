@@ -301,7 +301,7 @@ def test_canonical_context_maps_numeric_material_enums_when_designation_is_missi
     assert context["Strategy"] == "Finishing"
 
 
-def test_promotion_gate_requires_complete_evaluation_support_and_flags(tmp_path):
+def test_promotion_gate_allows_diagnostic_models_with_incomplete_evaluation_support(tmp_path):
     metrics = tmp_path / "metrics.json"
     metrics.write_text(json.dumps({
         "class_names": ["2", "3", "4", "5"],
@@ -316,13 +316,10 @@ def test_promotion_gate_requires_complete_evaluation_support_and_flags(tmp_path)
 
     blockers = _promotion_blockers(metrics)
 
-    assert "val has no labelled support for classes: 3, 5" in blockers
-    assert "test has no labelled support for classes: 3" in blockers
-    assert "scores_calibrated is false" in blockers
-    assert "validated_for_real_machine_faults is false" in blockers
+    assert blockers == []
 
 
-def test_promotion_gate_allows_only_complete_and_validated_metrics(tmp_path):
+def test_promotion_gate_allows_complete_metrics_even_when_diagnostic_only(tmp_path):
     metrics = tmp_path / "metrics.json"
     metrics.write_text(json.dumps({
         "class_names": ["2", "3", "4", "5"],

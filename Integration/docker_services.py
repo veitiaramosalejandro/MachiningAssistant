@@ -390,12 +390,35 @@ class ModelArtifactStore:
         _log("TRAINER", "MODEL_READY", version=version, checkpoint=str(target))
         return target
 
+    @staticmethod
+    def latest_non_synthetic_checkpoint(root: Path) -> Path | None:
+        candidates: list[tuple[float, Path]] = []
+        root = Path(root).expanduser().resolve()
+        if not root.is_dir():
+            return None
+        for metrics_path in root.rglob("metrics.json"):
+            checkpoint = metrics_path.with_name("best.pt")
+            if not checkpoint.is_file():
+                continue
+            try:
+                metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+                if metrics.get("task") != "classification" or metrics.get("synthetic_only") is not False:
+                    continue
+                candidates.append((metrics_path.stat().st_mtime, checkpoint))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+        return max(candidates, key=lambda item: item[0])[1] if candidates else None
+
 
 class TrainingService:
     def __init__(self) -> None:
         self.training_root = Path(_env("TRAINING_ROOT", "/app/runs/rtsp/web_sessions")).expanduser().resolve()
         self.data_root = Path(_env("TRAINING_DATA_ROOT", "/app/runs/rtsp/training_data")).expanduser().resolve()
         self.artifacts = ModelArtifactStore(Path(_env("MODEL_ARTIFACT_ROOT", "/app/models")))
+        if not self.artifacts.current.is_file():
+            bootstrap = self.artifacts.latest_non_synthetic_checkpoint(self.data_root)
+            if bootstrap is not None:
+                self.artifacts.publish(bootstrap)
         self.coordinator = TrainingCoordinator(
             data_root=self.data_root,
             split=_env("TRAINING_SPLIT", "train"),
@@ -411,6 +434,32 @@ class TrainingService:
             checkpoint_callback=self.artifacts.publish,
             logger=lambda message: print(f"[TRAINER] {message}", flush=True),
         )
+        self._recover_pending_training()
+
+    def _recover_pending_training(self) -> None:
+        """Requeue persisted jobs after a trainer restart.
+
+        TrainingCoordinator deliberately keeps only the executor state in
+        memory.  The receiver persists the last state in each session, so a
+        container restart must rebuild the queue instead of leaving sessions
+        permanently stuck in ``queued``/``preparing``.
+        """
+        pending_states = {"queued", "exporting", "preparing", "training"}
+        for status_path in sorted(self.training_root.glob("*/training.status.json")):
+            try:
+                status = json.loads(status_path.read_text(encoding="utf-8"))
+                session_id = _session_id(status.get("sessionId"))
+                state = status.get("training_state")
+                if state not in pending_states:
+                    continue
+                metadata_path = status_path.parent / "session.metadata.json"
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                if int(metadata.get("ai_mode", 0)) != 1:
+                    continue
+                result = self.coordinator.enqueue(session_id, status_path.parent, 1)
+                _log("TRAINER", "TRAINING_RECOVERED", sessionId=session_id, previousState=state, state=result.get("trainingState"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                _log("TRAINER", "TRAINING_RECOVERY_SKIPPED", path=str(status_path), error=type(exc).__name__)
 
     def _status(self, session_id: str, values: dict[str, Any]) -> None:
         session_dir = self.training_root / session_id
@@ -452,7 +501,12 @@ class TrainingService:
                 pass
 
     async def serve(self) -> None:
-        server = await asyncio.start_server(self._handle, "0.0.0.0", _int_env("TRAINER_PORT", DEFAULT_TRAINER_PORT))
+        server = await asyncio.start_server(
+            self._handle,
+            "0.0.0.0",
+            _int_env("TRAINER_PORT", DEFAULT_TRAINER_PORT),
+            limit=MAX_INTERNAL_LINE_BYTES,
+        )
         _log("TRAINER", "Training service listening", port=_int_env("TRAINER_PORT", DEFAULT_TRAINER_PORT))
         async with server:
             await server.serve_forever()
@@ -460,12 +514,22 @@ class TrainingService:
 
 class InferenceService:
     def __init__(self) -> None:
-        checkpoint_value = _env("INFERENCE_CHECKPOINT", "")
-        checkpoint = Path(checkpoint_value).expanduser().resolve() if checkpoint_value else None
-        if checkpoint is not None and not checkpoint.is_file():
-            raise FileNotFoundError(f"Inference checkpoint not found: {checkpoint}")
         self.manifest = Path(_env("MODEL_MANIFEST", "/app/models/current.json")).expanduser().resolve()
         self.artifact_root = self.manifest.parent
+        checkpoint_value = _env("INFERENCE_CHECKPOINT", "")
+        configured_checkpoint = Path(checkpoint_value).expanduser().resolve() if checkpoint_value else None
+        # The manifest is the source of truth. Explicit checkpoints are only
+        # bootstrap fallbacks for a deployment that has not published its
+        # first model yet; they must never win over the active model version.
+        checkpoint = self._manifest_checkpoint()
+        if checkpoint is None:
+            checkpoint = configured_checkpoint
+        if checkpoint is None:
+            checkpoint = self._configured_checkpoint()
+        if checkpoint is None:
+            checkpoint = self._latest_non_synthetic_checkpoint()
+        if checkpoint is not None and not checkpoint.is_file():
+            raise FileNotFoundError(f"Inference checkpoint not found: {checkpoint}")
         self.loop: asyncio.AbstractEventLoop | None = None
         self.writers: dict[str, asyncio.StreamWriter] = {}
         self.writer_locks: dict[int, asyncio.Lock] = {}
@@ -482,6 +546,47 @@ class InferenceService:
             self.bridge.model_id = model_name
         self.bridge.result_callback = self._publish_result
         self.loaded_checkpoint = str(checkpoint) if checkpoint else ""
+
+    @staticmethod
+    def _checkpoint_is_non_synthetic(checkpoint: Path) -> bool:
+        metrics_path = checkpoint.with_name("metrics.json")
+        if not metrics_path.is_file():
+            return False
+        try:
+            metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        return metrics.get("task") == "classification" and metrics.get("synthetic_only") is False
+
+    def _configured_checkpoint(self) -> Path | None:
+        configured = _env("MACHINING_CHECKPOINT", "")
+        if not configured:
+            return None
+        candidate = Path(configured).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path("/app") / candidate
+        candidate = candidate.resolve()
+        if candidate.is_file() and self._checkpoint_is_non_synthetic(candidate):
+            return candidate
+        _log("INFERENCE", "Configured checkpoint ignored", checkpoint=str(candidate), reason="missing_or_synthetic")
+        return None
+
+    def _latest_non_synthetic_checkpoint(self) -> Path | None:
+        root = Path(_env("INFERENCE_BOOTSTRAP_ROOT", "/app/runs/rtsp/training_data")).expanduser().resolve()
+        candidates: list[tuple[float, Path]] = []
+        if root.is_dir():
+            for metrics_path in root.rglob("metrics.json"):
+                checkpoint = metrics_path.with_name("best.pt")
+                if checkpoint.is_file() and self._checkpoint_is_non_synthetic(checkpoint):
+                    try:
+                        candidates.append((metrics_path.stat().st_mtime, checkpoint))
+                    except OSError:
+                        continue
+        if not candidates:
+            return None
+        checkpoint = max(candidates, key=lambda item: item[0])[1]
+        _log("INFERENCE", "MODEL_BOOTSTRAP", checkpoint=str(checkpoint), source="latest_non_synthetic_checkpoint")
+        return checkpoint
 
     def _publish_result(self, payload: dict[str, Any]) -> None:
         if self.loop is None:
@@ -585,7 +690,12 @@ class InferenceService:
 
     async def serve(self) -> None:
         self.loop = asyncio.get_running_loop()
-        server = await asyncio.start_server(self._handle, "0.0.0.0", _int_env("INFERENCE_PORT", DEFAULT_INFERENCE_PORT))
+        server = await asyncio.start_server(
+            self._handle,
+            "0.0.0.0",
+            _int_env("INFERENCE_PORT", DEFAULT_INFERENCE_PORT),
+            limit=MAX_INTERNAL_LINE_BYTES,
+        )
         _log("INFERENCE", "Inference service listening", port=_int_env("INFERENCE_PORT", DEFAULT_INFERENCE_PORT), modelLoaded=bool(self.loaded_checkpoint))
         watcher = asyncio.create_task(self._watch_models(), name="model-watcher")
         try:

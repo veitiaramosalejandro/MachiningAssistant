@@ -196,7 +196,8 @@ def load_manifest(data_dir=None, valid_frames=VALID_FRAMES, *, csv_path=None):
 
 
 def _score_name(score):
-    return str(int(score)) if score.is_integer() else str(score)
+    numeric = float(score)
+    return str(int(numeric)) if numeric.is_integer() else str(numeric)
 
 
 def load_recorded_quality(data_dir=None, valid_frames=VALID_FRAMES, *, csv_path=None):

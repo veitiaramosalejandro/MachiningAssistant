@@ -93,18 +93,22 @@ def load_reconstruction(model, checkpoint, device='auto'):
     return engine, runtime.StreamingPredictor(engine)
 
 
-def _builtin_factory(model):
+def _builtin_factory(model, context_provider=None):
     def factory(checkpoint, task, device):
         if task == 'classification':
             engine = load_classifier(model, checkpoint, device=device)
-            streamer = StreamingClassifier(engine)
+            # Context-aware socket models receive a session-bound provider in
+            # SocketTrainingBridge.  The registry keeps the provider optional
+            # so loading the engine itself does not fail before the session is
+            # created.
+            streamer = StreamingClassifier(engine, context_provider=context_provider)
         else:
             engine, streamer = load_reconstruction(model, checkpoint, device=device)
         return ModelRuntime(engine, streamer, BUILTIN_FAMILIES[model], task)
     return factory
 
 
-def load_runtime(model, checkpoint, task, device='auto', plugins=()):
+def load_runtime(model, checkpoint, task, device='auto', plugins=(), context_provider=None):
     """Build a fresh registry and load one model, without sharing model instances.
 
     Local .py plugins execute when loaded. Registering a built-in name or another
@@ -131,7 +135,7 @@ def load_runtime(model, checkpoint, task, device='auto', plugins=()):
         registry[name] = factory
 
     for name in BUILTIN_FAMILIES:
-        register_model(name, _builtin_factory(name))
+        register_model(name, _builtin_factory(name, context_provider=context_provider))
     for filename in plugins or ():
         path = Path(filename).expanduser().resolve()
         if path.suffix.lower() != '.py' or not path.is_file():
