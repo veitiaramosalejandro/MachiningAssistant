@@ -49,6 +49,8 @@ Payload: TypeAlias = dict[str, Any]
 HandlerResult: TypeAlias = str | Payload
 MessageHandler: TypeAlias = Callable[[Payload], HandlerResult | Awaitable[HandlerResult]]
 AudioChunkHandler: TypeAlias = Callable[[Payload], None | Awaitable[None]]
+ResponseHandler: TypeAlias = Callable[[Payload], None | Awaitable[None]]
+UnknownStopHandler: TypeAlias = Callable[[Payload], HandlerResult | Awaitable[HandlerResult]]
 
 
 class _SocketRequestError(ValueError):
@@ -241,6 +243,7 @@ class _AnalysisSession:
     latest_message: Payload | None = None
     initial_contexts: dict[str, str] = field(default_factory=dict)
     audio: _AudioStreamWorker | None = None
+    stopping: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,8 +387,6 @@ async def read_message(reader: asyncio.StreamReader) -> dict[str, Any]:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("invalid UTF-8 JSON envelope") from exc
     typed_message = ReceivedSocketMessage.from_mapping(_require_object(message, "message"))
-    if typed_message.payload != {} and typed_message.message_type not in {"analysis.heartbeat"}:
-        print(_redact_for_log(message))
     return {
         "type": typed_message.message_type,
         "requestId": typed_message.request_id,
@@ -558,6 +559,8 @@ class MachiningMonitorSocketServer:
         on_initial_context: MessageHandler | None = None,
         on_machine_list: MessageHandler | None = None,
         on_audio: AudioChunkHandler | None = None,
+        on_response: ResponseHandler | None = None,
+        on_unknown_stop: UnknownStopHandler | None = None,
         ffmpeg: str = DEFAULT_FFMPEG,
         audio_transport: str = "tcp",
         audio_chunk_ms: int = DEFAULT_AUDIO_CHUNK_MS,
@@ -578,6 +581,8 @@ class MachiningMonitorSocketServer:
             "analysis.machineList": on_machine_list,
         }
         self._on_audio = on_audio
+        self._on_response = on_response
+        self._on_unknown_stop = on_unknown_stop
         self._ffmpeg = ffmpeg
         self._audio_transport = audio_transport
         self._audio_chunk_ms = audio_chunk_ms
@@ -646,6 +651,29 @@ class MachiningMonitorSocketServer:
         future = asyncio.run_coroutine_threadsafe(self._publish_result(payload), loop)
         future.add_done_callback(self._result_publish_done)
 
+    async def _notify_response(
+        self,
+        message_type: str,
+        request_id: str,
+        payload: Payload,
+        *,
+        status: str = "sent",
+    ) -> None:
+        if self._on_response is None:
+            return
+        try:
+            result = self._on_response({
+                "type": message_type,
+                "requestId": request_id,
+                "payload": payload,
+                "status": status,
+            })
+            if inspect.isawaitable(result):
+                await result
+        except Exception as exc:
+            # Observability must never terminate the socket connection.
+            self._logger(f"Analyzer response log failed: {type(exc).__name__}")
+
     def _result_publish_done(self, future: Any) -> None:
         try:
             future.result()
@@ -669,6 +697,7 @@ class MachiningMonitorSocketServer:
             request_id = str(uuid4())
         response.setdefault("requestId", request_id)
         await self._write_frame(writer, encode_message("analysis.result", request_id, response))
+        await self._notify_response("analysis.result", request_id, response)
 
     async def _write_frame(self, writer: asyncio.StreamWriter, frame: bytes) -> None:
         lock = self._writer_locks.setdefault(id(writer), asyncio.Lock())
@@ -728,6 +757,11 @@ class MachiningMonitorSocketServer:
 
                 try:
                     await self._write_frame(writer, encode_message(ACCEPTED_MESSAGE_TYPE, message["requestId"], response))
+                    await self._notify_response(
+                        ACCEPTED_MESSAGE_TYPE,
+                        message["requestId"],
+                        response,
+                    )
                 except (ConnectionError, OSError):
                     self._log_request(message, result="disconnected", reason="response_write_failed")
                     break
@@ -950,21 +984,52 @@ class MachiningMonitorSocketServer:
 
     async def _stop_session(self, payload: Payload) -> Payload:
         session_id = payload["sessionId"]
-        session = self._sessions.pop(session_id, None)
+        session = self._sessions.get(session_id)
         if session is None:
+            if session_id in self._ended_sessions:
+                return {"sessionId": session_id, "state": "alreadyStopped"}
+            if self._on_unknown_stop is not None:
+                try:
+                    result = self._on_unknown_stop(payload)
+                    if inspect.isawaitable(result):
+                        result = await result
+                except Exception as exc:
+                    raise _SocketHandlerError("analysis.stop.recovery", type(exc).__name__) from exc
+                if isinstance(result, str):
+                    return {"sessionId": session_id, "state": result}
+                response = _require_object(result, "unknown stop handler result")
+                response = dict(response)
+                response.setdefault("sessionId", session_id)
+                if not isinstance(response.get("state"), str) or not response["state"]:
+                    raise ValueError("unknown stop handler result must contain a non-empty state")
+                return response
             raise _SocketRequestError("session_unknown", "unknown session")
+        if session.stopping:
+            return {"sessionId": session_id, "state": "stopping"}
+        session.stopping = True
         try:
             if session.audio is not None:
                 await session.audio.stop()
-            return await self._call_handler("analysis.stop", payload, "stopped")
-        finally:
+            response = await self._call_handler("analysis.stop", payload, "stopped")
+        except Exception:
+            # Keep the session available for a retry if finalization failed.
+            # The persisted bridge state is therefore not orphaned by a
+            # transient trainer or transport error.
+            session.stopping = False
+            raise
+        else:
+            self._sessions.pop(session_id, None)
             self._ended_sessions.add(session_id)
             if len(self._ended_sessions) > 10000:
                 self._ended_sessions.clear()
+            return response
 
     async def _expire_sessions(self) -> None:
         now = time.monotonic()
-        expired = [session_id for session_id, session in self._sessions.items() if session.lease_deadline <= now]
+        expired = [
+            session_id for session_id, session in self._sessions.items()
+            if session.lease_deadline <= now and not session.stopping
+        ]
         for session_id in expired:
             try:
                 await self._stop_session({"sessionId": session_id})
@@ -1087,6 +1152,7 @@ async def _run_server(args: argparse.Namespace) -> None:
         on_data=bridge.on_data,
         on_stop=bridge.on_stop,
         on_audio=bridge.on_audio_async,
+        on_response=bridge.on_response,
         logger=print,
     )
     bridge.result_callback = server.publish_result_from_thread

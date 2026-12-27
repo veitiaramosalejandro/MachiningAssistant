@@ -9,6 +9,7 @@ features are present and numeric.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -140,6 +141,34 @@ def _checkpoint_contract() -> dict[str, Any]:
 def _json_line(path: Path, value: object) -> None:
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(value, ensure_ascii=False, allow_nan=False) + "\n")
+
+
+def _redact_log_value(value: Any) -> Any:
+    """Redact credentials before emitting operational Docker logs."""
+    if isinstance(value, dict):
+        safe: dict[str, Any] = {}
+        for key, item in value.items():
+            normalized = str(key).casefold().replace("_", "")
+            if any(marker in normalized for marker in (
+                "password", "secret", "token", "apikey", "privatekey", "credential",
+            )):
+                safe[str(key)] = "[redacted]"
+            else:
+                safe[str(key)] = _redact_log_value(item)
+        return safe
+    if isinstance(value, list):
+        return [_redact_log_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_log_value(item) for item in value]
+    return value
+
+
+def _docker_log(logger: Callable[[str], None], group: str, event: dict[str, Any]) -> None:
+    record = {
+        "loggedAtUtc": datetime.now(timezone.utc).isoformat(),
+        **event,
+    }
+    logger(f"[{group}] {json.dumps(_redact_log_value(record), ensure_ascii=False, allow_nan=False)}")
 
 
 def _stream_context_from_socket_context(raw: object, *, session_id: str, sequence: int) -> dict[str, Any]:
@@ -294,7 +323,10 @@ class SocketTrainingBridge:
         self.root = root.expanduser().resolve()
         self.logger = logger
         self.transport = transport
-        self.model_id = model
+        # A receiver may start before the first model has been trained.  Keep
+        # the selected model family so a later artifact can be promoted by the
+        # inference service without requiring a process restart.
+        self.model_id = model or ("cnn" if require_inference_model else None)
         self.checkpoint = checkpoint.expanduser().resolve() if checkpoint is not None else None
         self.device = device
         self.result_callback = result_callback
@@ -749,6 +781,20 @@ class SocketTrainingBridge:
                     raw_context = data
             else:
                 raw_context = None
+            _docker_log(
+                self.logger,
+                "CONTEXT_RECEIVED",
+                {
+                    "sessionId": session_id,
+                    "sequence": payload.get("sequence"),
+                    "kind": payload.get("kind"),
+                    "positionSeconds": payload.get("positionSeconds"),
+                    "aiMode": payload.get("aiMode"),
+                    "contextPresent": isinstance(raw_context, dict),
+                    "context": raw_context if isinstance(raw_context, dict) else None,
+                    "dataKeys": sorted(data.keys()) if isinstance(data, dict) else [],
+                },
+            )
             if isinstance(raw_context, dict):
                 job["latest_raw_context"] = raw_context
                 # Validate the external value even when this is not a
@@ -1080,6 +1126,19 @@ class SocketTrainingBridge:
             job["metadata_status"] = "running"
             self._write_status(job)
 
+    def on_response(self, response: dict[str, Any]) -> None:
+        """Log responses emitted by the Analyzer back to MachiningMonitor."""
+        payload = response.get("payload")
+        session_id = payload.get("sessionId") if isinstance(payload, dict) else None
+        if not isinstance(session_id, str):
+            _docker_log(self.logger, "RESPONSE_SENT", response)
+            return
+        with self._lock:
+            job = self._sessions.get(session_id)
+            if job is None:
+                return
+            _docker_log(self.logger, "RESPONSE_SENT", response)
+
     def on_stop(self, payload: dict[str, Any]) -> str | dict[str, Any]:
         session_id = str(payload["sessionId"])
         training_response: dict[str, Any] | None = None
@@ -1127,6 +1186,16 @@ class SocketTrainingBridge:
             job = self._sessions.get(session_id)
             if job is None:
                 return
+            _docker_log(
+                self.logger,
+                "TRAINING",
+                {
+                    "sessionId": session_id,
+                    "state": values.get("training_state"),
+                    "message": values.get("training_message"),
+                    "details": values,
+                },
+            )
             job.update(values)
             self._write_status(job)
 

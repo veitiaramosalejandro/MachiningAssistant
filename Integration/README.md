@@ -1,5 +1,39 @@
 # MA Monitor → Machining Analysis：接口研究与协议草案
 
+## Despliegue Docker en tres servicios
+
+El `docker-compose.yml` separa el flujo en tres contenedores:
+
+- `machining-receiver`: único servicio publicado en `7444`; conserva el socket TLS y las sesiones.
+- `machining-trainer`: recibe sesiones `aiMode=1` después de `analysis.stop`, entrena en segundo plano y publica modelos en `models/versions`.
+- `machining-inference`: procesa `aiMode=2`, mantiene la cola de inferencia y recarga el modelo indicado por `models/current.json`.
+
+Arranque:
+
+```powershell
+docker compose build
+docker compose up -d
+docker compose ps
+```
+
+En `aiMode=1`, el receptor guarda audio, contexto y etiquetas en `runs/rtsp/web_sessions`. Al cerrar la sesión, el entrenador prepara los datos y ejecuta el entrenamiento. Cuando termina correctamente, crea una versión inmutable bajo `models/versions/<version>/best.pt` y actualiza `models/current.json` de forma atómica.
+
+En `aiMode=2`, el receptor necesita que `machining-inference` tenga un checkpoint cargado. Si todavía no hay un modelo entrenado, el servicio rechaza la sesión con `aiMode=2 requires a non-synthetic classification checkpoint`; esto evita responder con un modelo inexistente o sintético. Después de un entrenamiento válido, el inferidor detecta `current.json` y carga el nuevo modelo sin reiniciar el receptor.
+
+Para arrancar con un checkpoint ya existente, se puede definir en `.env` una ruta interna del contenedor, por ejemplo:
+
+```dotenv
+INFERENCE_CHECKPOINT=/app/runs/rtsp/training_data/jobs/<job>/training_runs/<run>/classification/cnn/best.pt
+```
+
+Los tres servicios escriben logs estructurados en Docker:
+
+```powershell
+docker compose logs -f machining-receiver
+docker compose logs -f machining-trainer
+docker compose logs -f machining-inference
+```
+
 ## Entrada principal: RTSP en tiempo real
 
 La fuente de audio en tiempo real es RTSP, no gRPC. La configuración está en

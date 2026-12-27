@@ -135,6 +135,49 @@ def test_dispatch_accepts_current_analyzer_commands_and_direct_context_data():
     asyncio.run(scenario())
 
 
+def test_stop_is_idempotent_while_finalization_is_in_progress():
+    async def scenario():
+        session_id = str(uuid4())
+        release = asyncio.Event()
+
+        async def on_stop(_payload):
+            await release.wait()
+            return "stopped"
+
+        server = MachiningMonitorSocketServer(
+            certificate_file="unused-for-dispatch-test.pem",
+            on_start=lambda _payload: "accepted",
+            on_stop=on_stop,
+        )
+        await server._dispatch(
+            "analysis.start",
+            {
+                "sessionId": session_id,
+                "url": "rtsp://127.0.0.1:8555/audio",
+                "username": "audio",
+                "password": "secret",
+                "origin": "Driver",
+                "leaseSeconds": 60,
+                "aiMode": 0,
+            },
+        )
+
+        stopping = asyncio.create_task(server._dispatch("analysis.stop", {"sessionId": session_id}))
+        await asyncio.sleep(0)
+        assert await server._dispatch("analysis.stop", {"sessionId": session_id}) == {
+            "sessionId": session_id,
+            "state": "stopping",
+        }
+        release.set()
+        assert await stopping == {"sessionId": session_id, "state": "stopped"}
+        assert await server._dispatch("analysis.stop", {"sessionId": session_id}) == {
+            "sessionId": session_id,
+            "state": "alreadyStopped",
+        }
+
+    asyncio.run(scenario())
+
+
 def test_dispatch_rejects_embedded_rtsp_credentials():
     async def scenario():
         server = MachiningMonitorSocketServer(certificate_file="unused-for-dispatch-test.pem")
@@ -219,6 +262,7 @@ def test_initial_context_wire_flow_is_correlated_idempotent_and_keeps_socket_ope
         session_id = str(uuid4())
         revision_id = str(uuid4())
         initial_calls = []
+        sent_responses = []
         server = MachiningMonitorSocketServer(
             certificate_file="unused-for-dispatch-test.pem",
             ffmpeg="__missing_ffmpeg__",
@@ -227,6 +271,7 @@ def test_initial_context_wire_flow_is_correlated_idempotent_and_keeps_socket_ope
             on_data=lambda _payload: "dataAccepted",
             on_heartbeat=lambda _payload: "alive",
             on_stop=lambda _payload: "stopped",
+            on_response=sent_responses.append,
         )
         reader = asyncio.StreamReader()
         writer = _MemoryWriter()
@@ -267,6 +312,8 @@ def test_initial_context_wire_flow_is_correlated_idempotent_and_keeps_socket_ope
         assert responses[1]["payload"]["state"] == "initialContextAccepted"
         assert responses[2]["payload"]["state"] == "initialContextAccepted"
         assert len(initial_calls) == 1
+        assert len(sent_responses) == 6
+        assert all(item["type"] == "analysis.accepted" for item in sent_responses)
         assert writer.drain_calls == 6
         assert writer.closed
 

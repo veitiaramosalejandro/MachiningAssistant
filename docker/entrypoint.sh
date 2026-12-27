@@ -1,6 +1,18 @@
 #!/bin/sh
 set -eu
 
+case "${SERVICE_ROLE:-combined}" in
+  receiver|trainer|inference)
+    exec python -m Integration.docker_services "${SERVICE_ROLE}"
+    ;;
+  combined)
+    ;;
+  *)
+    echo "Unknown SERVICE_ROLE: ${SERVICE_ROLE}" >&2
+    exit 64
+    ;;
+esac
+
 set -- \
   --mode monitor-socket \
   --device "${MACHINING_DEVICE:-cpu}" \

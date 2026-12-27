@@ -15,11 +15,13 @@ import json
 import math
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import re
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any, Callable
 import wave
 
@@ -506,6 +508,51 @@ class TrainingCoordinator:
         _atomic_lines(path, lines)
         return path
 
+    def _run_training_process(self, session_id: str, command: list[str], log_path: Path) -> int:
+        """Stream child-training output to both the persisted log and Docker stdout."""
+        process = subprocess.Popen(
+            command,
+            cwd=self.project_root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        output: Queue[str | None] = Queue()
+
+        def read_output() -> None:
+            assert process.stdout is not None
+            try:
+                for line in process.stdout:
+                    output.put(line)
+            finally:
+                output.put(None)
+
+        reader = threading.Thread(target=read_output, name=f"training-output-{session_id}", daemon=True)
+        reader.start()
+        deadline = time.monotonic() + 24 * 60 * 60
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("w", encoding="utf-8") as log:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    process.kill()
+                    raise subprocess.TimeoutExpired(command, 24 * 60 * 60)
+                try:
+                    line = output.get(timeout=min(1.0, remaining))
+                except Empty:
+                    continue
+                if line is None:
+                    break
+                log.write(line)
+                log.flush()
+                message = line.rstrip()
+                if message:
+                    self.logger(f"[TRAINING_OUTPUT] sessionId={session_id} {message}")
+        returncode = process.wait(timeout=30)
+        reader.join(timeout=30)
+        return returncode
+
     @staticmethod
     def _split_coverage(path: Path) -> dict[str, int]:
         coverage = {"train": 0, "val": 0, "test": 0}
@@ -555,12 +602,9 @@ class TrainingCoordinator:
             if self.with_context:
                 command.extend(["--with-context", "--context-data-dir", str(self.data_root / "raw")])
             log_path = job_root / "training.log"
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            with log_path.open("w", encoding="utf-8") as log:
-                process = subprocess.run(command, cwd=self.project_root, stdout=log, stderr=subprocess.STDOUT,
-                                         check=False, timeout=24 * 60 * 60)
-            if process.returncode != 0:
-                raise RuntimeError(f"training process exited with code {process.returncode}")
+            returncode = self._run_training_process(session_id, command, log_path)
+            if returncode != 0:
+                raise RuntimeError(f"training process exited with code {returncode}")
             metrics = sorted(output_root.glob("**/classification/cnn/metrics.json"), key=lambda path: path.stat().st_mtime)
             checkpoint = metrics[-1].with_name("best.pt") if metrics else None
             if checkpoint is None or not checkpoint.is_file():

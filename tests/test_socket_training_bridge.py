@@ -66,6 +66,50 @@ def test_machining_monitor_context_is_prepared_for_rtsp_training(tmp_path):
     assert build_stream_feature_vector(row["context"]).tolist() == pytest.approx([490.0, 100.0, 490.0, 364.0, 98.0, 356.72, 32.48])
 
 
+def test_docker_logs_group_context_training_and_response_events(tmp_path):
+    logs = []
+    bridge = SocketTrainingBridge(tmp_path, logs.append)
+    session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
+    bridge.on_start({
+        "sessionId": session_id,
+        "url": "rtsp://127.0.0.1:8555/audio",
+        "origin": "Driver",
+        "aiMode": 1,
+    })
+    bridge.on_data({
+        "sessionId": session_id,
+        "sequence": 1,
+        "kind": "context",
+        "data": {
+            "Tool": {"DiameterMm": 12},
+            "Parameters": {
+                "SpindleSpeed": {"ProgrammedRpm": 1700, "AdjustmentPercent": 100, "AdjustedRpm": 1700},
+                "FeedRate": {"ProgrammedMmPerMin": 1400, "AdjustmentPercent": 100, "AdjustedMmPerMin": 1400},
+            },
+            "password": "must-not-be-written",
+        },
+        "positionSeconds": 0,
+        "aiMode": 1,
+    })
+    bridge.update_training_status(session_id, {
+        "training_state": "training",
+        "training_message": "Running CNN1D-VAE training",
+    })
+    bridge.on_response({
+        "type": "analysis.accepted",
+        "requestId": "request-1",
+        "status": "sent",
+        "payload": {"sessionId": session_id, "state": "dataAccepted"},
+    })
+
+    output = "\n".join(logs)
+    assert "[CONTEXT_RECEIVED]" in output
+    assert "[TRAINING]" in output
+    assert "[RESPONSE_SENT]" in output
+    assert "must-not-be-written" not in output
+    assert "[redacted]" in output
+
+
 def test_ai_mode_one_pairs_audio_context_and_quality_classification(tmp_path):
     bridge = SocketTrainingBridge(tmp_path, lambda _message: None)
     session_id = "68cdc893-6213-49bd-b15a-8dfb5961437e"
