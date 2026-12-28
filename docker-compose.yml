@@ -25,6 +25,8 @@ services:
       TRAINER_PORT: 7551
       INFERENCE_HOST: machining-inference
       INFERENCE_PORT: 7552
+      ANALYSIS_TRACE: ${ANALYSIS_TRACE:-false}
+      ANALYSIS_LOG_AUDIO_EVERY: ${ANALYSIS_LOG_AUDIO_EVERY:-25}
     ports:
       - "${ANALYZER_PORT:-7444}:7444"
     volumes:
@@ -111,6 +113,8 @@ services:
       INFERENCE_SESSION_ROOT: /app/runs/rtsp/inference_sessions
       MACHINING_DEVICE: ${MACHINING_DEVICE:-cpu}
       INFERENCE_PORT: 7552
+      ANALYSIS_TRACE: ${ANALYSIS_TRACE:-false}
+      ANALYSIS_LOG_AUDIO_EVERY: ${ANALYSIS_LOG_AUDIO_EVERY:-25}
     volumes:
       - ./runs:/app/runs
       - ./models:/app/models:ro

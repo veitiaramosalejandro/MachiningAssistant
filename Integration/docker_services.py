@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -98,6 +99,35 @@ def _log(role: str, event: str, **details: Any) -> None:
     print(f"[{role}] {event}{suffix}", flush=True)
 
 
+def _trace_enabled() -> bool:
+    return _env("ANALYSIS_TRACE", "false").strip().casefold() in {"1", "true", "yes", "on"}
+
+
+def _trace_audio_every() -> int:
+    return max(1, _int_env("ANALYSIS_LOG_AUDIO_EVERY", 25))
+
+
+def _redact_trace_value(value: Any) -> Any:
+    """Redact secrets before structured analysis traces reach Docker logs."""
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            normalized = str(key).casefold().replace("_", "")
+            if any(marker in normalized for marker in ("password", "secret", "token", "apikey", "privatekey", "credential")):
+                result[str(key)] = "[redacted]"
+            else:
+                result[str(key)] = _redact_trace_value(item)
+        return result
+    if isinstance(value, list):
+        return [_redact_trace_value(item) for item in value]
+    return value
+
+
+def _trace(role: str, event: str, **details: Any) -> None:
+    if _trace_enabled():
+        _log(role, event, **_redact_trace_value(details))
+
+
 def _internal_start_payload(payload: dict[str, Any]) -> dict[str, Any]:
     # The inference worker does not need the RTSP credentials.  The URL is
     # retained only for the existing session audit metadata, where it is
@@ -126,6 +156,8 @@ class InferenceClient:
         self.lock = asyncio.Lock()
         self.reader_task: asyncio.Task[None] | None = None
         self.stop_ack: asyncio.Future[None] | None = None
+        self.audio_chunks_sent = 0
+        self.audio_bytes_sent = 0
 
     async def start(self, payload: dict[str, Any]) -> None:
         try:
@@ -136,6 +168,16 @@ class InferenceClient:
                 raise RuntimeError(str(response.get("error", "inference start failed")))
             if response.get("type") != "accepted":
                 raise RuntimeError("inference service returned an invalid start response")
+            _trace(
+                "RECEIVER",
+                "ANALYSIS_REQUEST_SENT",
+                messageType="start",
+                sessionId=payload.get("sessionId"),
+                aiMode=payload.get("aiMode"),
+                inferenceHost=self.host,
+                inferencePort=self.port,
+                response=response.get("payload"),
+            )
             self.reader_task = asyncio.create_task(self._read_results(), name=f"inference-results-{payload['sessionId']}")
         except Exception:
             if self.writer is not None:
@@ -154,17 +196,51 @@ class InferenceClient:
         await _write_internal(self.writer, {"type": message_type, "payload": payload}, self.lock)
 
     async def send_data(self, payload: dict[str, Any]) -> None:
+        _trace(
+            "RECEIVER",
+            "ANALYSIS_REQUEST_SENT",
+            messageType="data",
+            sessionId=payload.get("sessionId"),
+            sequence=payload.get("sequence"),
+            kind=payload.get("kind"),
+            positionSeconds=payload.get("positionSeconds"),
+            data=payload.get("data"),
+        )
         await self._send("data", payload)
 
     async def send_initial_context(self, payload: dict[str, Any]) -> None:
+        _trace(
+            "RECEIVER",
+            "ANALYSIS_REQUEST_SENT",
+            messageType="initialContext",
+            sessionId=payload.get("sessionId"),
+            revisionId=payload.get("revisionId"),
+            context=payload.get("context"),
+        )
         await self._send("initialContext", payload)
 
     async def send_audio(self, chunk: dict[str, Any]) -> None:
         pcm = chunk.get("pcm16le")
         if not isinstance(pcm, (bytes, bytearray, memoryview)):
             raise ValueError("inference audio chunk has no pcm16le bytes")
+        pcm_bytes = bytes(pcm)
+        self.audio_chunks_sent += 1
+        self.audio_bytes_sent += len(pcm_bytes)
+        if self.audio_chunks_sent == 1 or self.audio_chunks_sent % _trace_audio_every() == 0:
+            _trace(
+                "RECEIVER",
+                "ANALYSIS_AUDIO_SENT",
+                sessionId=chunk.get("sessionId"),
+                chunkNumber=self.audio_chunks_sent,
+                firstFrame=chunk.get("firstFrame"),
+                sampleRateHz=chunk.get("sampleRateHz", 44100),
+                channels=chunk.get("channels", 2),
+                pcmBytes=len(pcm_bytes),
+                totalBytes=self.audio_bytes_sent,
+                sha256=hashlib.sha256(pcm_bytes).hexdigest(),
+            )
         payload = {key: value for key, value in chunk.items() if key != "pcm16le"}
-        payload["pcm16leBase64"] = base64.b64encode(bytes(pcm)).decode("ascii")
+        payload["pcm16leBase64"] = base64.b64encode(pcm_bytes).decode("ascii")
         await self._send("audio", payload)
 
     async def stop(self, session_id: str) -> None:
@@ -197,6 +273,12 @@ class InferenceClient:
             while True:
                 message = await _read_internal(self.reader)
                 if message.get("type") == "result" and isinstance(message.get("payload"), dict):
+                    _trace(
+                        "RECEIVER",
+                        "ANALYSIS_RESPONSE_RECEIVED",
+                        sessionId=message["payload"].get("sessionId"),
+                        response=message["payload"],
+                    )
                     await self.result_callback(message["payload"])
                 elif message.get("type") == "accepted":
                     payload = message.get("payload")
@@ -337,6 +419,12 @@ class ReceiverService:
         return response
 
     async def _publish_result(self, payload: dict[str, Any]) -> None:
+        _trace(
+            "RECEIVER",
+            "ANALYSIS_RESPONSE_PUBLISHED",
+            sessionId=payload.get("sessionId"),
+            response=payload,
+        )
         if self.server is not None:
             self.server.publish_result_from_thread(payload)
 
@@ -589,6 +677,12 @@ class InferenceService:
         return checkpoint
 
     def _publish_result(self, payload: dict[str, Any]) -> None:
+        _trace(
+            "INFERENCE",
+            "ANALYSIS_RESPONSE_SENT",
+            sessionId=payload.get("sessionId"),
+            response=payload,
+        )
         if self.loop is None:
             return
         session_id = payload.get("sessionId")
@@ -606,6 +700,8 @@ class InferenceService:
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         session_id: str | None = None
         session_stopped = False
+        audio_chunks_received = 0
+        audio_bytes_received = 0
         lock = self.writer_locks.setdefault(id(writer), asyncio.Lock())
         try:
             while True:
@@ -616,20 +712,66 @@ class InferenceService:
                     raise ValueError("inference payload must be an object")
                 if message_type == "start":
                     session_id = _session_id(payload.get("sessionId"))
+                    _trace(
+                        "INFERENCE",
+                        "ANALYSIS_REQUEST_RECEIVED",
+                        messageType="start",
+                        sessionId=session_id,
+                        payload=payload,
+                    )
                     await asyncio.to_thread(self.bridge.on_start, payload)
                     self.writers[session_id] = writer
                     await _write_internal(writer, {"type": "accepted", "payload": {"sessionId": session_id, "state": "accepted"}}, lock)
                 elif message_type == "initialContext":
+                    _trace(
+                        "INFERENCE",
+                        "ANALYSIS_REQUEST_RECEIVED",
+                        messageType="initialContext",
+                        sessionId=payload.get("sessionId"),
+                        payload=payload,
+                    )
                     await asyncio.to_thread(self.bridge.on_initial_context, payload)
                 elif message_type == "data":
+                    _trace(
+                        "INFERENCE",
+                        "ANALYSIS_REQUEST_RECEIVED",
+                        messageType="data",
+                        sessionId=payload.get("sessionId"),
+                        sequence=payload.get("sequence"),
+                        kind=payload.get("kind"),
+                        positionSeconds=payload.get("positionSeconds"),
+                        data=payload.get("data"),
+                    )
                     await asyncio.to_thread(self.bridge.on_data, payload)
                 elif message_type == "audio":
                     encoded = payload.pop("pcm16leBase64", None)
                     if not isinstance(encoded, str):
                         raise ValueError("inference audio has no pcm16leBase64")
-                    payload["pcm16le"] = base64.b64decode(encoded, validate=True)
+                    pcm_bytes = base64.b64decode(encoded, validate=True)
+                    audio_chunks_received += 1
+                    audio_bytes_received += len(pcm_bytes)
+                    if audio_chunks_received == 1 or audio_chunks_received % _trace_audio_every() == 0:
+                        _trace(
+                            "INFERENCE",
+                            "ANALYSIS_AUDIO_RECEIVED",
+                            sessionId=payload.get("sessionId"),
+                            chunkNumber=audio_chunks_received,
+                            firstFrame=payload.get("firstFrame"),
+                            sampleRateHz=payload.get("sampleRateHz", 44100),
+                            channels=payload.get("channels", 2),
+                            pcmBytes=len(pcm_bytes),
+                            totalBytes=audio_bytes_received,
+                            sha256=hashlib.sha256(pcm_bytes).hexdigest(),
+                        )
+                    payload["pcm16le"] = pcm_bytes
                     await self.bridge.on_audio_async(payload)
                 elif message_type == "stop":
+                    _trace(
+                        "INFERENCE",
+                        "ANALYSIS_REQUEST_RECEIVED",
+                        messageType="stop",
+                        sessionId=payload.get("sessionId"),
+                    )
                     if session_id is not None:
                         await asyncio.to_thread(self.bridge.wait_for_response_idle, session_id)
                         await asyncio.to_thread(self.bridge.on_stop, payload)
