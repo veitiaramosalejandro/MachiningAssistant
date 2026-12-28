@@ -1,7 +1,0 @@
-{
-  "model": "cnn",
-  "version": "20261228T112832Z-526e7fe4",
-  "checkpoint": "versions/20261228T112832Z-526e7fe4/best.pt",
-  "sourceCheckpoint": "/app/runs/rtsp/training_data/jobs/20261228T112047Z-78633238/training_runs/train/2026-12-28_11-21-41_524305/classification/cnn/best.pt",
-  "publishedAtUtc": "2026-12-28T11:28:42.183188+00:00"
-}

@@ -36,3 +36,4 @@ artifacts/
 .env.*
 *.pem
 *.key
+models/
