@@ -4,6 +4,7 @@ import time
 
 from Integration.socket_training_bridge import WINDOW_BYTES, SocketTrainingBridge
 from Integration.socket_training_coordinator import (
+    EXPECTED_RECORDED_CLASS_NAMES,
     SocketSessionExporter,
     TrainingCoordinator,
     _canonical_context,
@@ -304,11 +305,11 @@ def test_canonical_context_maps_numeric_material_enums_when_designation_is_missi
 def test_promotion_gate_allows_diagnostic_models_with_incomplete_evaluation_support(tmp_path):
     metrics = tmp_path / "metrics.json"
     metrics.write_text(json.dumps({
-        "class_names": ["2", "3", "4", "5"],
+        "class_names": list(EXPECTED_RECORDED_CLASS_NAMES),
         "label_counts": {
-            "train": [28, 80, 65, 8],
-            "val": [36, 0, 27, 0],
-            "test": [4, 0, 30, 83],
+            "train": [28, 80, 65, 8, 12, 9, 7],
+            "val": [36, 0, 27, 0, 4, 0, 0],
+            "test": [4, 0, 30, 83, 2, 1, 0],
         },
         "scores_calibrated": False,
         "validated_for_real_machine_faults": False,
@@ -322,13 +323,25 @@ def test_promotion_gate_allows_diagnostic_models_with_incomplete_evaluation_supp
 def test_promotion_gate_allows_complete_metrics_even_when_diagnostic_only(tmp_path):
     metrics = tmp_path / "metrics.json"
     metrics.write_text(json.dumps({
-        "class_names": ["2", "3", "4", "5"],
-        "label_counts": {"val": [10, 10, 10, 10], "test": [10, 10, 10, 10]},
+        "class_names": list(EXPECTED_RECORDED_CLASS_NAMES),
+        "label_counts": {"val": [10, 10, 10, 10, 10, 10, 10], "test": [10, 10, 10, 10, 10, 10, 10]},
         "scores_calibrated": True,
         "validated_for_real_machine_faults": True,
     }), encoding="utf-8")
 
     assert _promotion_blockers(metrics) == []
+
+
+def test_promotion_gate_rejects_checkpoint_with_only_five_quality_classes(tmp_path):
+    metrics = tmp_path / "metrics.json"
+    metrics.write_text(json.dumps({
+        "class_names": ["1", "2", "3", "4", "5"],
+        "label_counts": {"train": [1, 1, 1, 1, 1]},
+    }), encoding="utf-8")
+
+    blockers = _promotion_blockers(metrics)
+
+    assert blockers and "exactly the seven recorded quality classes" in blockers[0]
 
 
 def test_stop_enqueues_export_even_when_automatic_training_is_disabled(tmp_path):

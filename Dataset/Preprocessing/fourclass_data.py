@@ -22,13 +22,17 @@ from .active_dataset import LEGACY_DATA_DIR, resolve_dataset_dir
 
 CLASS_NAMES = ('Non-conforming', 'Deficient', 'Conforming', 'Good', 'Excellent', 'Off', 'Empty')
 # The Analyzer contract uses the numeric enum below.  Keep the descriptive
-# names beside it for manifests and reports; recorded training may still expose
-# only the scores present in its immutable train split as model classes.
+# names beside it for manifests and reports.
 RECORDED_QUALITY_CLASS_NAMES = (
     'Unclassified', 'Non-conforming', 'Deficient', 'Conforming',
     'Good', 'Excellent', 'Off', 'Empty',
 )
 RECORDED_QUALITY_SCORES = tuple(range(len(RECORDED_QUALITY_CLASS_NAMES)))
+# Production socket classification deliberately excludes the non-training
+# value ``Unclassified`` and always has seven output classes: quality scores
+# 1..7.  This is the contract consumed by aiMode=2.
+RECORDED_MODEL_SCORES = tuple(range(1, 8))
+RECORDED_MODEL_CLASS_NAMES = tuple(str(score) for score in RECORDED_MODEL_SCORES)
 VALID_FRAMES = 220500
 SAMPLE_RATE = 44100
 FS = SAMPLE_RATE
@@ -200,7 +204,13 @@ def _score_name(score):
     return str(int(numeric)) if numeric.is_integer() else str(numeric)
 
 
-def load_recorded_quality(data_dir=None, valid_frames=VALID_FRAMES, *, csv_path=None):
+def load_recorded_quality(
+    data_dir=None,
+    valid_frames=VALID_FRAMES,
+    *,
+    csv_path=None,
+    required_scores=None,
+):
     """Use stable, manually rated machining windows from the original-segment index."""
     data_dir = resolve_dataset_dir(data_dir)
     csv_path = data_dir/'segments.csv' if csv_path is None else Path(csv_path).expanduser().resolve()
@@ -248,8 +258,21 @@ def load_recorded_quality(data_dir=None, valid_frames=VALID_FRAMES, *, csv_path=
                              f'{", ".join(map(_score_name, grades[split])) or "none"})' for split in SPLITS)
         raise ValueError('Recorded quality training requires at least two grades in train and '
                          f'nonempty train/val/test splits. Eligible original machining windows: {coverage}.')
-    names = [_score_name(score) for score in grades['train']]
-    index_by_score = {score: index for index, score in enumerate(grades['train'])}
+    configured_scores = None
+    if required_scores is not None:
+        configured_scores = tuple(sorted(set(int(score) for score in required_scores)))
+        if not configured_scores or any(score not in RECORDED_QUALITY_SCORES for score in configured_scores):
+            raise ValueError('required_scores must contain valid recorded quality scores in 0..7')
+        missing = [score for score in configured_scores if score not in grades['train']]
+        if missing:
+            available = ', '.join(map(_score_name, grades['train'])) or 'none'
+            raise ValueError(
+                'Recorded quality training requires every configured grade in train; '
+                f'missing: {", ".join(map(_score_name, missing))}; available: {available}'
+            )
+    train_scores = configured_scores if configured_scores is not None else tuple(grades['train'])
+    names = [_score_name(score) for score in train_scores]
+    index_by_score = {score: index for index, score in enumerate(train_scores)}
     rows = []
     seen_ids, seen_bases, seen_paths = set(), set(), set()
     source_splits = {}

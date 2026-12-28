@@ -23,7 +23,10 @@ from typing import Any, Callable
 import numpy as np
 
 from Dataset.Preprocessing.quality_context import ContextTimeline
-from Dataset.Preprocessing.fourclass_data import RECORDED_QUALITY_CLASS_NAMES
+from Dataset.Preprocessing.fourclass_data import (
+    RECORDED_MODEL_CLASS_NAMES,
+    RECORDED_QUALITY_CLASS_NAMES,
+)
 from classification_streaming import StreamingClassifier
 from Integration.rtsp_cnc_metadata import STREAM_FEATURE_NAMES, build_stream_feature_vector
 from Integration.socket_inference_coordinator import InferenceCoordinator
@@ -36,7 +39,9 @@ WINDOW_FRAMES = SAMPLE_RATE_HZ * 5
 WINDOW_BYTES = WINDOW_FRAMES * CHANNELS * SAMPLE_BYTES
 MIN_TRAINING_SECONDS = 600
 MINIMUM_LABELED_WINDOWS = MIN_TRAINING_SECONDS // 5
-MODEL_CLASS_NAMES = tuple(str(index) for index in range(8))
+# The live inference contract is seven quality scores (1..7). Score 0 is an
+# annotation value meaning "Unclassified" and must never be a model output.
+MODEL_CLASS_NAMES = tuple(RECORDED_MODEL_CLASS_NAMES)
 
 # Ground-truth labels received in the CNC context for an ``aiMode=1``
 # learning session.  The score is the operator/API value; ``label_index`` is
@@ -128,7 +133,8 @@ def _checkpoint_contract() -> dict[str, Any]:
         "context_features": list(STREAM_FEATURE_NAMES),
         "class_names": list(MODEL_CLASS_NAMES),
         "quality_class_map": {
-            str(index): name for index, name in enumerate(RECORDED_QUALITY_CLASS_NAMES)
+            str(index): RECORDED_QUALITY_CLASS_NAMES[index]
+            for index in range(1, len(RECORDED_QUALITY_CLASS_NAMES))
         },
         "output_fields": [
             "qualityClassification",
@@ -357,6 +363,7 @@ class SocketTrainingBridge:
                 context_provider=lambda _start, _end: {},
             )
             self.predictor = runtime.engine
+            self._validate_model_class_contract(self.predictor, "loaded checkpoint")
         else:
             self.predictor = None
         if self.predictor is not None:
@@ -394,6 +401,15 @@ class SocketTrainingBridge:
         if getattr(self.predictor, "context_schema", None):
             context_provider = lambda start, end: self._model_context_for_window(session_id, start, end)
         return StreamingClassifier(self.predictor, context_provider=context_provider)
+
+    @staticmethod
+    def _validate_model_class_contract(predictor: Any, source: str) -> None:
+        class_names = list(getattr(predictor, "class_names", ()))
+        if class_names != list(MODEL_CLASS_NAMES):
+            raise ValueError(
+                f"{source} exposes invalid class_names {class_names!r}; "
+                f"expected exactly {list(MODEL_CLASS_NAMES)!r}"
+            )
 
     def _model_context_for_window(self, session_id: str, start: float, end: float) -> dict[str, Any]:
         with self._lock:
@@ -1223,6 +1239,7 @@ class SocketTrainingBridge:
             context_provider=lambda _start, _end: {},
         )
         predictor = runtime.engine
+        self._validate_model_class_contract(predictor, "promoted checkpoint")
         if getattr(predictor, "sample_rate", SAMPLE_RATE_HZ) != SAMPLE_RATE_HZ:
             raise ValueError("promoted checkpoint must consume 44100 Hz audio")
         if getattr(predictor, "valid_frames", WINDOW_FRAMES) != WINDOW_FRAMES:

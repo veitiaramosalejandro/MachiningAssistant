@@ -41,6 +41,9 @@ MODEL_SAMPLE_BYTES: Final = 2
 DEFAULT_AUDIO_CHUNK_MS: Final = 20
 DEFAULT_FFMPEG: Final = "ffmpeg"
 DEFAULT_MINIMUM_LABELED_WINDOWS: Final = 120
+# RTSP shutdown must be bounded. A stalled FFmpeg/RTSP read must not leave the
+# Analyzer protocol session permanently in ``stopping``.
+AUDIO_STOP_TIMEOUT_SECONDS: Final = 3.0
 PROJECT_ROOT: Final = Path(__file__).resolve().parents[1]
 DEFAULT_CERTIFICATE: Final = PROJECT_ROOT / "certs" / "machining-assistant-analyzer.crt"
 DEFAULT_PRIVATE_KEY: Final = PROJECT_ROOT / "certs" / "machining-assistant-analyzer.key"
@@ -141,15 +144,34 @@ class _AudioStreamWorker:
         await asyncio.wait_for(self.ready.wait(), timeout=timeout)
 
     async def stop(self) -> None:
+        """Stop the RTSP worker without allowing it to block session finalization."""
         self._stop.set()
         process = self._process
         if process is not None and process.returncode is None:
             process.terminate()
-        if self._task is not None:
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+        task = self._task
+        if task is None:
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(task), AUDIO_STOP_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            # A blocked stdout read or RTSP teardown must not hold analysis.stop
+            # forever. Kill the child and cancel the reader task; the session
+            # finalizer can then persist its stopped state and release the slot.
+            process = self._process or process
+            if process is not None and process.returncode is None:
+                process.kill()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.logger(
+                f"RTSP audio session {self.session_id} did not stop within "
+                f"{AUDIO_STOP_TIMEOUT_SECONDS:g}s; worker cancelled"
+            )
+        except asyncio.CancelledError:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        finally:
             self._task = None
 
     async def _run(self) -> None:

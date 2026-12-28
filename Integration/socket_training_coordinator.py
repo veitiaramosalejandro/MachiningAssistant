@@ -28,7 +28,11 @@ from typing import Any, Callable
 import wave
 
 from Dataset.Preprocessing.build_segments import build_dataset_segments
-from Dataset.Preprocessing.fourclass_data import load_recorded_quality
+from Dataset.Preprocessing.fourclass_data import (
+    RECORDED_MODEL_CLASS_NAMES,
+    RECORDED_MODEL_SCORES,
+    load_recorded_quality,
+)
 from Integration.socket_training_bridge import _quality_from_context
 
 
@@ -41,6 +45,9 @@ FRAME_BYTES = CHANNELS * SAMPLE_WIDTH
 SPLIT_FIELDS = ("recording_id", "source_recording_id", "split")
 VALID_SPLITS = {"train", "val", "test", "exclude"}
 PROMOTION_SPLITS = ("val", "test")
+# A model serving the monitor socket must expose the complete quality enum.
+# ``Unclassified`` (score 0) is an annotation state, not a trainable output.
+EXPECTED_RECORDED_CLASS_NAMES = tuple(RECORDED_MODEL_CLASS_NAMES)
 
 _STRATEGY_NAMES = {
     0: "Unknown", 1: "Roughing", 2: "SemiFinishing", 3: "Finishing",
@@ -287,6 +294,11 @@ def _promotion_blockers(metrics_path: Path) -> list[str]:
         return ["metrics.class_names is missing or invalid"]
     if not isinstance(label_counts, dict):
         return ["metrics.label_counts is missing or invalid"]
+    if class_names != list(EXPECTED_RECORDED_CLASS_NAMES):
+        return [
+            "metrics.class_names must be exactly the seven recorded quality classes "
+            f"{list(EXPECTED_RECORDED_CLASS_NAMES)!r}; got {class_names!r}"
+        ]
     # Missing validation support is recorded in metrics and keeps the model in
     # diagnostic_only mode, but it does not prevent serving a non-synthetic
     # checkpoint. This allows the service to respond while the evaluation set
@@ -628,7 +640,27 @@ class TrainingCoordinator:
                              manifest=manifest, split_coverage=coverage, split_csv=str(split_csv))
                 return
             prepared, dataset_fingerprint, dataset_reused = self._prepare_dataset(split_csv, session_id)
-            names, rows = load_recorded_quality(data_dir=prepared, csv_path=prepared / "segments.csv")
+            try:
+                names, rows = load_recorded_quality(
+                    data_dir=prepared,
+                    csv_path=prepared / "segments.csv",
+                    required_scores=RECORDED_MODEL_SCORES,
+                )
+            except ValueError as exc:
+                message = str(exc)
+                if "requires every configured grade in train" not in message:
+                    raise
+                self._status(
+                    session_id,
+                    "waiting_for_dataset",
+                    message,
+                    prepared_dir=str(prepared),
+                    expected_class_names=list(EXPECTED_RECORDED_CLASS_NAMES),
+                    dataset_fingerprint=dataset_fingerprint,
+                    dataset_reused=dataset_reused,
+                )
+                self.logger(f"{session_id}: waiting for complete class coverage: {message}")
+                return
             if len([row for row in rows if row["split"] == "train"]) < self.min_labeled_windows:
                 self._status(session_id, "waiting_for_dataset",
                              f"Need at least {self.min_labeled_windows} eligible labelled train windows",

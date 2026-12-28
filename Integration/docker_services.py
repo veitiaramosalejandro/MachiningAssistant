@@ -27,7 +27,11 @@ from uuid import UUID, uuid4
 
 from Integration.machining_monitor_socket import MachiningMonitorSocketServer
 from Integration.socket_training_bridge import SocketTrainingBridge
-from Integration.socket_training_coordinator import TrainingCoordinator
+from Integration.socket_training_coordinator import (
+    EXPECTED_RECORDED_CLASS_NAMES,
+    TrainingCoordinator,
+    _promotion_blockers,
+)
 
 
 MAX_INTERNAL_LINE_BYTES = 16 * 1024 * 1024
@@ -457,6 +461,13 @@ class ModelArtifactStore:
         self.current = self.root / "current.json"
 
     def publish(self, checkpoint: Path) -> Path:
+        checkpoint = Path(checkpoint).expanduser().resolve()
+        metrics_path = checkpoint.with_name("metrics.json")
+        blockers = _promotion_blockers(metrics_path)
+        if blockers:
+            raise ValueError(
+                "Refusing to publish an incompatible checkpoint: " + "; ".join(blockers)
+            )
         version = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
         target_dir = self.versions / version
         target_dir.mkdir(parents=True, exist_ok=False)
@@ -468,6 +479,8 @@ class ModelArtifactStore:
             "checkpoint": str(target.relative_to(self.root)).replace("\\", "/"),
             "sourceCheckpoint": str(checkpoint),
             "publishedAtUtc": _utc_now(),
+            "class_names": list(EXPECTED_RECORDED_CLASS_NAMES),
+            "num_classes": len(EXPECTED_RECORDED_CLASS_NAMES),
         }
         temporary = self.current.with_name(f".{self.current.name}.{uuid4().hex}.tmp")
         try:
@@ -490,7 +503,11 @@ class ModelArtifactStore:
                 continue
             try:
                 metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
-                if metrics.get("task") != "classification" or metrics.get("synthetic_only") is not False:
+                if (
+                    metrics.get("task") != "classification"
+                    or metrics.get("synthetic_only") is not False
+                    or metrics.get("class_names") != list(EXPECTED_RECORDED_CLASS_NAMES)
+                ):
                     continue
                 candidates.append((metrics_path.stat().st_mtime, checkpoint))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -610,8 +627,11 @@ class InferenceService:
         # bootstrap fallbacks for a deployment that has not published its
         # first model yet; they must never win over the active model version.
         checkpoint = self._manifest_checkpoint()
-        if checkpoint is None:
-            checkpoint = configured_checkpoint
+        if checkpoint is None and configured_checkpoint is not None:
+            if self._checkpoint_is_non_synthetic(configured_checkpoint):
+                checkpoint = configured_checkpoint
+            else:
+                _log("INFERENCE", "Configured checkpoint ignored", checkpoint=str(configured_checkpoint), reason="missing_or_incompatible")
         if checkpoint is None:
             checkpoint = self._configured_checkpoint()
         if checkpoint is None:
@@ -644,7 +664,11 @@ class InferenceService:
             metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return False
-        return metrics.get("task") == "classification" and metrics.get("synthetic_only") is False
+        return (
+            metrics.get("task") == "classification"
+            and metrics.get("synthetic_only") is False
+            and metrics.get("class_names") == list(EXPECTED_RECORDED_CLASS_NAMES)
+        )
 
     def _configured_checkpoint(self) -> Path | None:
         configured = _env("MACHINING_CHECKPOINT", "")
@@ -656,7 +680,7 @@ class InferenceService:
         candidate = candidate.resolve()
         if candidate.is_file() and self._checkpoint_is_non_synthetic(candidate):
             return candidate
-        _log("INFERENCE", "Configured checkpoint ignored", checkpoint=str(candidate), reason="missing_or_synthetic")
+        _log("INFERENCE", "Configured checkpoint ignored", checkpoint=str(candidate), reason="missing_or_incompatible")
         return None
 
     def _latest_non_synthetic_checkpoint(self) -> Path | None:
@@ -808,7 +832,11 @@ class InferenceService:
             return None
         try:
             payload = json.loads(self.manifest.read_text(encoding="utf-8"))
-            relative = payload.get("checkpoint") if isinstance(payload, dict) else None
+            if not isinstance(payload, dict):
+                return None
+            if payload.get("class_names") != list(EXPECTED_RECORDED_CLASS_NAMES):
+                return None
+            relative = payload.get("checkpoint")
             if not isinstance(relative, str):
                 return None
             path = (self.artifact_root / relative).resolve()
