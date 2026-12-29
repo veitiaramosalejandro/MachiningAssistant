@@ -1,0 +1,137 @@
+services:
+  machining-receiver:
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+    image: machining-assistant:prod
+    container_name: machining-receiver
+    hostname: machining-receiver
+    init: true
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Europe/Lisbon}
+      PYTHONUNBUFFERED: "1"
+      SERVICE_ROLE: receiver
+      ANALYZER_HOST: 0.0.0.0
+      ANALYZER_CONTAINER_PORT: 7444
+      ANALYZER_CERTIFICATE: /app/certs/machining-assistant-analyzer.crt
+      ANALYZER_PRIVATE_KEY: /app/certs/machining-assistant-analyzer.key
+      FFMPEG_BINARY: ffmpeg
+      AUDIO_TRANSPORT: ${AUDIO_TRANSPORT:-tcp}
+      AUDIO_CHUNK_MS: ${AUDIO_CHUNK_MS:-20}
+      TRAINING_ROOT: /app/runs/rtsp/web_sessions
+      TRAINING_MIN_LABELED_WINDOWS: ${TRAINING_MIN_LABELED_WINDOWS:-120}
+      TRAINER_HOST: machining-trainer
+      TRAINER_PORT: 7551
+      INFERENCE_HOST: machining-inference
+      INFERENCE_PORT: 7552
+      ANALYSIS_TRACE: ${ANALYSIS_TRACE:-false}
+      ANALYSIS_LOG_AUDIO_EVERY: ${ANALYSIS_LOG_AUDIO_EVERY:-25}
+    ports:
+      - "${ANALYZER_PORT:-7444}:7444"
+    volumes:
+      - ./certs:/app/certs:ro
+      - ./runs:/app/runs
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      machining-trainer:
+        condition: service_healthy
+      machining-inference:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    healthcheck:
+      test:
+        ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1', 7444), 2); s.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  machining-trainer:
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+    image: machining-assistant:prod
+    container_name: machining-trainer
+    hostname: machining-trainer
+    init: true
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Europe/Lisbon}
+      PYTHONUNBUFFERED: "1"
+      SERVICE_ROLE: trainer
+      PYTORCH_THREADS: ${PYTORCH_THREADS:-1}
+      TRAINING_ROOT: /app/runs/rtsp/web_sessions
+      TRAINING_DATA_ROOT: /app/runs/rtsp/training_data
+      TRAINING_SPLIT: ${TRAINING_SPLIT:-train}
+      TRAINING_EPOCHS: ${TRAINING_EPOCHS:-1}
+      # One selector controls both model workers. Use auto, cuda or cpu in .env.
+      TRAINING_DEVICE: ${MACHINING_DEVICE:-auto}
+      TRAINING_MIN_LABELED_WINDOWS: ${TRAINING_MIN_LABELED_WINDOWS:-120}
+      AUTO_TRAIN_ON_STOP: ${AUTO_TRAIN_ON_STOP:-true}
+      TRAINING_PREDICT_OVERRIDES: ${TRAINING_PREDICT_OVERRIDES:-false}
+      MODEL_ARTIFACT_ROOT: /app/models
+      TRAINER_PORT: 7551
+    volumes:
+      - ./runs:/app/runs
+      - ./models:/app/models
+    gpus: all
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    healthcheck:
+      test:
+        ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1', 7551), 2); s.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  machining-inference:
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+    image: machining-assistant:prod
+    container_name: machining-inference
+    hostname: machining-inference
+    init: true
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Europe/Lisbon}
+      PYTHONUNBUFFERED: "1"
+      SERVICE_ROLE: inference
+      MODEL_NAME: ${MODEL_NAME:-cnn}
+      INFERENCE_CHECKPOINT: ${INFERENCE_CHECKPOINT:-}
+      MACHINING_CHECKPOINT: ${MACHINING_CHECKPOINT:-}
+      INFERENCE_BOOTSTRAP_ROOT: /app/runs/rtsp/training_data
+      MODEL_MANIFEST: ${MODEL_MANIFEST:-/app/models/current.json}
+      INFERENCE_SESSION_ROOT: /app/runs/rtsp/inference_sessions
+      # auto uses CUDA when the probe succeeds and falls back to CPU. cuda is
+      # strict and fails fast if Docker cannot expose the GPU.
+      MACHINING_DEVICE: ${MACHINING_DEVICE:-auto}
+      INFERENCE_PORT: 7552
+      ANALYSIS_TRACE: ${ANALYSIS_TRACE:-false}
+      ANALYSIS_LOG_AUDIO_EVERY: ${ANALYSIS_LOG_AUDIO_EVERY:-25}
+    volumes:
+      - ./runs:/app/runs
+      - ./models:/app/models:ro
+    gpus: all
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    healthcheck:
+      test:
+        ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1', 7552), 2); s.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
