@@ -355,6 +355,52 @@ def _promotion_blockers(metrics_path: Path | dict[str, Any]) -> list[str]:
     return blockers
 
 
+def _split_label_counts(rows: list[dict[str, Any]], class_names: list[str]) -> dict[str, list[int]]:
+    """Count the actual recorded labels in each split before training starts.
+
+    The training entry point can evaluate a non-empty split even when that split
+    contains only a subset of the configured classes.  That produces a valid
+    looking checkpoint with a meaningless validation/test score.  Keep this
+    preflight independent from the model so the coordinator can reject that
+    dataset before spending GPU time.
+    """
+    counts = {split: [0] * len(class_names) for split in ("train", "val", "test")}
+    for row in rows:
+        split = row.get("split")
+        if split not in counts:
+            continue
+        try:
+            index = int(row["label_index"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid label_index in {split} dataset row") from exc
+        if not 0 <= index < len(class_names):
+            raise ValueError(f"label_index {index} is outside the configured class space")
+        counts[split][index] += 1
+    return counts
+
+
+def _evaluation_coverage_blockers(
+    rows: list[dict[str, Any]], class_names: list[str]
+) -> tuple[list[str], dict[str, list[int]]]:
+    """Return missing-class blockers and counts for the evaluation splits."""
+    counts = _split_label_counts(rows, class_names)
+    if not PROMOTION_REQUIRE_ALL_EVAL_CLASSES:
+        return [], counts
+    blockers = []
+    for split in PROMOTION_SPLITS:
+        missing = [
+            class_names[index]
+            for index, count in enumerate(counts[split])
+            if count < 1
+        ]
+        if missing:
+            blockers.append(
+                f"{split} is missing recorded quality classes {missing!r}; "
+                "add labelled source recordings before training"
+            )
+    return blockers, counts
+
+
 class SocketSessionExporter:
     """Convert one stopped bridge directory into one recorded data folder."""
 
@@ -763,6 +809,24 @@ class TrainingCoordinator:
                     dataset_reused=dataset_reused,
                 )
                 self.logger(f"{session_id}: waiting for complete class coverage: {message}")
+                return
+            coverage_blockers, split_label_counts = _evaluation_coverage_blockers(rows, names)
+            if coverage_blockers:
+                message = "Training waiting for complete validation/test class coverage: " + "; ".join(
+                    coverage_blockers
+                )
+                self._status(
+                    session_id,
+                    "waiting_for_dataset",
+                    message,
+                    prepared_dir=str(prepared),
+                    class_names=names,
+                    split_label_counts=split_label_counts,
+                    expected_class_names=list(EXPECTED_RECORDED_CLASS_NAMES),
+                    dataset_fingerprint=dataset_fingerprint,
+                    dataset_reused=dataset_reused,
+                )
+                self.logger(f"{session_id}: {message}; counts={split_label_counts}")
                 return
             if len([row for row in rows if row["split"] == "train"]) < self.min_labeled_windows:
                 self._status(session_id, "waiting_for_dataset",

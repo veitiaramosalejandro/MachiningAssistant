@@ -9,6 +9,7 @@ from Integration.socket_training_coordinator import (
     SocketSessionExporter,
     TrainingCoordinator,
     _canonical_context,
+    _evaluation_coverage_blockers,
     _promotion_blockers,
 )
 
@@ -186,6 +187,39 @@ def test_clean_training_root_uses_new_labels_to_fill_eval_splits(tmp_path):
         assert [row["split"] for row in rows] == ["train", "val", "test", "train"]
     finally:
         coordinator.close(wait=True)
+
+
+def test_evaluation_preflight_rejects_splits_without_all_recorded_classes():
+    class_names = list(EXPECTED_RECORDED_CLASS_NAMES)
+    rows = [
+        {"split": "train", "label_index": index}
+        for index in range(len(class_names))
+    ]
+    rows.extend({"split": "val", "label_index": 2} for _ in range(3))
+    rows.extend({"split": "test", "label_index": 4} for _ in range(3))
+
+    blockers, counts = _evaluation_coverage_blockers(rows, class_names)
+
+    assert blockers
+    assert "val is missing recorded quality classes" in blockers[0]
+    assert "test is missing recorded quality classes" in blockers[1]
+    assert counts["val"] == [0, 0, 3, 0, 0, 0, 0]
+    assert counts["test"] == [0, 0, 0, 0, 3, 0, 0]
+
+
+def test_evaluation_preflight_accepts_all_recorded_classes():
+    class_names = list(EXPECTED_RECORDED_CLASS_NAMES)
+    rows = [
+        {"split": split, "label_index": index}
+        for split in ("train", "val", "test")
+        for index in range(len(class_names))
+    ]
+
+    blockers, counts = _evaluation_coverage_blockers(rows, class_names)
+
+    assert blockers == []
+    assert counts["val"] == [1] * len(class_names)
+    assert counts["test"] == [1] * len(class_names)
 
 
 def test_exporter_uses_numeric_machining_activity_from_socket_contract(tmp_path):

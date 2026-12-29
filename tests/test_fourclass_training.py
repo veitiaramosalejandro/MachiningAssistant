@@ -246,6 +246,11 @@ def test_real_model_training_saves_five_quality_tier_checkpoint_and_best_predict
     assert Path(metrics['evaluation_checkpoint']) == output/'best.pt'
     assert np.asarray(metrics['test']['confusion_matrix']).shape == (5, 5)
     assert metrics['test']['sample_count'] == 2
+    for split in ('validation', 'test'):
+        assert all(key in metrics[split] for key in (
+            'loss', 'ce_loss', 'reconstruction_loss', 'kl_loss', 'override_loss'))
+        assert all(np.isfinite(metrics[split][key]) for key in (
+            'loss', 'ce_loss', 'reconstruction_loss', 'kl_loss', 'override_loss'))
     assert metrics['label_counts']['train'] == [1, 1, 1, 1, 1]
     with (output/'test_predictions.csv').open(encoding='utf-8-sig', newline='') as handle:
         predictions = list(csv.DictReader(handle))

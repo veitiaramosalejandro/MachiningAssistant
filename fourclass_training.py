@@ -180,18 +180,29 @@ def restore_history_metrics(history, evaluations):
 
 def format_classification_metrics(metrics):
     """Use the same named aggregate metrics in training and independent tests."""
-    return (f'ACC={metrics["accuracy"]:.6f}; P(macro)={metrics["macro_precision"]:.6f}; '
-            f'R(macro)={metrics["macro_recall"]:.6f}; F1(macro)={metrics["macro_f1"]:.6f}')
+    message = (f'ACC={metrics["accuracy"]:.6f}; P(macro)={metrics["macro_precision"]:.6f}; '
+               f'R(macro)={metrics["macro_recall"]:.6f}; F1(macro)={metrics["macro_f1"]:.6f}')
+    loss_names = ('loss', 'ce_loss', 'reconstruction_loss', 'kl_loss', 'override_loss')
+    if all(name in metrics for name in loss_names[:4]):
+        message += (f'; Loss={metrics["loss"]:.6f}; CE={metrics["ce_loss"]:.6f}; '
+                    f'MSE={metrics["reconstruction_loss"]:.6f}; KL={metrics["kl_loss"]:.6f}')
+        if 'override_loss' in metrics:
+            message += f'; Override={metrics["override_loss"]:.6f}'
+    return message
 
 
 def section_heading(title):
     return f' {title} '.center(64, '-')
 
 
-def evaluate(model, loader, class_names):
+def evaluate(model, loader, class_names, valid_frames=VALID_FRAMES,
+             reconstruction_weight=.05, beta=.001, class_weights=None):
     model.eval()
     device = next(model.parameters()).device
     truths, scores, override_truths, override_predictions = [], [], [], []
+    loss_sums = {'loss': 0., 'ce_loss': 0., 'reconstruction_loss': 0.,
+                 'kl_loss': 0., 'override_loss': 0.}
+    sample_count = 0
     predict_overrides = bool(getattr(model, 'predict_overrides', False))
     with torch.inference_mode():
         for signal, labels, *extras in loader:
@@ -202,11 +213,21 @@ def evaluate(model, loader, class_names):
                     raise ValueError('Context is required by this model')
                 inputs['context'] = extras.pop(0).to(device)
             targets = extras.pop(0).to(device) if predict_overrides and extras else None
-            output = model(signal.to(device), reconstruct=False, **inputs)
+            signal = signal.to(device)
+            labels = labels.to(device)
+            output = model(signal, reconstruct=reconstruction_weight > 0, **inputs)
             logits = output['logits']
             probabilities = logits.softmax(dim=-1)
             if not torch.isfinite(probabilities).all():
                 raise RuntimeError('Non-finite class scores')
+            values = joint_loss(
+                output, labels, signal, valid_frames, reconstruction_weight, beta,
+                override_targets=targets, class_weights=class_weights,
+            )
+            batch_size = len(labels)
+            sample_count += batch_size
+            for key in loss_sums:
+                loss_sums[key] += float(values[key].detach()) * batch_size
             truths.append(labels.cpu().numpy()); scores.append(probabilities.cpu().numpy())
             if predict_overrides:
                 if targets is None or 'override_percent' not in output:
@@ -215,6 +236,7 @@ def evaluate(model, loader, class_names):
                 override_predictions.append(output['override_percent'].cpu().numpy())
     truth, probabilities = np.concatenate(truths), np.concatenate(scores)
     metrics = classification_metrics(truth, probabilities.argmax(axis=1), class_names)
+    metrics.update({key: value / sample_count for key, value in loss_sums.items()})
     if predict_overrides:
         actual = np.concatenate(override_truths)
         predicted = np.concatenate(override_predictions)
@@ -627,8 +649,15 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
                           f'MSE={sums["reconstruction_loss"]/count:.6g}; KL={sums["kl_loss"]/count:.6g}; '
                           f'Override={sums["override_loss"]/count:.6g}', flush=True)
             should_evaluate = epoch % settings['eval_every'] == 0 or epoch == settings['epochs']
-            val = evaluate(model, loaders['val'], class_names)[0] if should_evaluate else None
-            test = evaluate(model, loaders['test'], class_names)[0] if should_evaluate and settings['test_during_training'] else None
+            evaluate_kwargs = {
+                'valid_frames': valid_frames,
+                'reconstruction_weight': settings['reconstruction_weight'],
+                'beta': settings['beta'],
+                'class_weights': class_weights,
+            }
+            val = evaluate(model, loaders['val'], class_names, **evaluate_kwargs)[0] if should_evaluate else None
+            test = (evaluate(model, loaders['test'], class_names, **evaluate_kwargs)[0]
+                    if should_evaluate and settings['test_during_training'] else None)
             improved = val is not None and (best_metric is None or val['macro_f1'] > best_metric)
             if improved:
                 best_metric, best_epoch = val['macro_f1'], epoch
@@ -639,10 +668,20 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
                    'val_macro_precision': val['macro_precision'] if val else None,
                    'val_macro_recall': val['macro_recall'] if val else None,
                    'val_macro_f1': val['macro_f1'] if val else None,
+                   'val_loss': val['loss'] if val else None,
+                   'val_ce_loss': val['ce_loss'] if val else None,
+                   'val_reconstruction_loss': val['reconstruction_loss'] if val else None,
+                   'val_kl_loss': val['kl_loss'] if val else None,
+                   'val_override_loss': val['override_loss'] if val else None,
                    'test_accuracy': test['accuracy'] if test else None,
                    'test_macro_precision': test['macro_precision'] if test else None,
                    'test_macro_recall': test['macro_recall'] if test else None,
                    'test_macro_f1': test['macro_f1'] if test else None,
+                   'test_loss': test['loss'] if test else None,
+                   'test_ce_loss': test['ce_loss'] if test else None,
+                   'test_reconstruction_loss': test['reconstruction_loss'] if test else None,
+                   'test_kl_loss': test['kl_loss'] if test else None,
+                   'test_override_loss': test['override_loss'] if test else None,
                    'validation_evaluated': val is not None, 'test_evaluated': test is not None}
             history.append(row)
             if should_evaluate:
@@ -671,8 +710,14 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
         if best_state is None:
             raise RuntimeError('No validation-selected checkpoint exists')
         model.load_state_dict(best_state)
-        validation_result = evaluate(model, loaders['val'], class_names)
-        test_result = evaluate(model, loaders['test'], class_names)
+        evaluate_kwargs = {
+            'valid_frames': valid_frames,
+            'reconstruction_weight': settings['reconstruction_weight'],
+            'beta': settings['beta'],
+            'class_weights': class_weights,
+        }
+        validation_result = evaluate(model, loaders['val'], class_names, **evaluate_kwargs)
+        test_result = evaluate(model, loaders['test'], class_names, **evaluate_kwargs)
         validation_metrics = validation_result[0]
         test_metrics, test_truth, test_scores = test_result[:3]
         test_override_truth = test_result[3] if settings['predict_overrides'] else None
