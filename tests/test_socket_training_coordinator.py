@@ -1,4 +1,5 @@
 import json
+import csv
 import threading
 import time
 
@@ -139,6 +140,26 @@ def test_exporter_creates_recorded_quality_layout_without_inventing_labels(tmp_p
     assert events["annotations"][0]["machine_state"] == "machining"
     assert contexts["contexts"][0]["context"]["Tool"]["DiameterMm"] == 12.5
     assert "qualityClassification" not in contexts["contexts"][0]["context"]
+
+
+def test_clean_training_root_bootstraps_required_source_splits(tmp_path):
+    coordinator = TrainingCoordinator(data_root=tmp_path, auto_train=False)
+    try:
+        for session_id in ("recording-train", "recording-val", "recording-test", "recording-next"):
+            coordinator._ensure_split(session_id)
+
+        with (tmp_path / "source_splits.csv").open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+
+        assert [row["split"] for row in rows] == ["train", "val", "test", "train"]
+
+        # Reprocessing an existing session keeps its original assignment.
+        coordinator._ensure_split("recording-val")
+        with (tmp_path / "source_splits.csv").open(newline="", encoding="utf-8") as handle:
+            rows_after_retry = list(csv.DictReader(handle))
+        assert rows_after_retry == rows
+    finally:
+        coordinator.close(wait=True)
 
 
 def test_exporter_uses_numeric_machining_activity_from_socket_contract(tmp_path):

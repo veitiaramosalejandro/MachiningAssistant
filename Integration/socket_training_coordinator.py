@@ -3,8 +3,10 @@
 The socket is deliberately only a capture/inference transport.  This module
 turns a stopped ``aiMode=1`` session into the repository's recorded-quality
 dataset format and runs the existing training entry point in a worker thread.
-It never invents a machine state, quality label, context value, or dataset
-split.
+It never invents a machine state, quality label, or context value.  On a clean
+training root it bootstraps the first three source recordings into train,
+validation, and test so a fresh installation can initialize its split table
+without manual file creation.
 """
 from __future__ import annotations
 
@@ -558,10 +560,19 @@ class TrainingCoordinator:
                 rows = [{field: (entry.get(field) or "").strip() for field in SPLIT_FIELDS} for entry in reader]
         existing = {row["recording_id"]: row for row in rows if row.get("recording_id")}
         row = existing.get(session_id)
-        if row is not None and row["split"] != self.split:
-            raise ValueError(f"{session_id}: existing source split is {row['split']!r}, not {self.split!r}")
         if row is None:
-            rows.append({"recording_id": session_id, "source_recording_id": session_id, "split": self.split})
+            # A fresh deployment has no split table yet.  Seed one source in
+            # each required split automatically; once coverage exists, keep
+            # using the configured split (normally train).  Existing rows are
+            # immutable so retries/recovery never move a source between sets.
+            split = self.split
+            if self.split == "train":
+                covered = {item["split"] for item in rows if item.get("split") in VALID_SPLITS}
+                for candidate in ("train", "val", "test"):
+                    if candidate not in covered:
+                        split = candidate
+                        break
+            rows.append({"recording_id": session_id, "source_recording_id": session_id, "split": split})
         lines: list[str] = []
         output = tempfile.SpooledTemporaryFile(mode="w+", encoding="utf-8", newline="")
         try:
