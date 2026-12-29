@@ -10,9 +10,10 @@ $dnsNames = @(
     $CommonName,
     "localhost",
     "PCDEV17",
-    "host.docker.internal"
+    "host.docker.internal",
+    "edgexpert-17d7"
 ) | Select-Object -Unique
-$ipNames = @("127.0.0.1", "172.16.10.136", "172.16.10.137")
+$ipNames = @("127.0.0.1", "172.16.10.136", "172.16.10.137", "172.16.10.194")
 $subjectAlternativeNameExtension = "2.5.29.17={text}" +
     (($dnsNames | ForEach-Object { "DNS=$($_)" }) -join "&") + "&" +
     (($ipNames | ForEach-Object { "IPAddress=$($_)" }) -join "&")
