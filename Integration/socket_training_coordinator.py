@@ -562,16 +562,14 @@ class TrainingCoordinator:
         row = existing.get(session_id)
         if row is None:
             # A fresh deployment has no split table yet.  Seed one source in
-            # each required split automatically; once coverage exists, keep
-            # using the configured split (normally train).  Existing rows are
-            # immutable so retries/recovery never move a source between sets.
+            # each required split automatically.  After that, use the new
+            # recording's labels to fill missing classes in validation/test;
+            # recordings that do not improve evaluation coverage stay in train.
+            # Existing rows are immutable so retries/recovery never move a
+            # source between sets.
             split = self.split
             if self.split == "train":
-                covered = {item["split"] for item in rows if item.get("split") in VALID_SPLITS}
-                for candidate in ("train", "val", "test"):
-                    if candidate not in covered:
-                        split = candidate
-                        break
+                split = self._automatic_split_for_recording(rows, session_id)
             rows.append({"recording_id": session_id, "source_recording_id": session_id, "split": split})
         lines: list[str] = []
         output = tempfile.SpooledTemporaryFile(mode="w+", encoding="utf-8", newline="")
@@ -585,6 +583,56 @@ class TrainingCoordinator:
             output.close()
         _atomic_lines(path, lines)
         return path
+
+    def _recording_scores(self, recording_id: str) -> set[int]:
+        """Read recorded quality scores exported for one source recording."""
+        events_path = self.data_root / "raw" / recording_id / "events.json"
+        try:
+            payload = json.loads(events_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return set()
+        annotations = payload.get("annotations") if isinstance(payload, dict) else None
+        if not isinstance(annotations, list):
+            return set()
+        scores: set[int] = set()
+        for annotation in annotations:
+            if not isinstance(annotation, dict):
+                continue
+            try:
+                score = int(annotation.get("quality"))
+            except (TypeError, ValueError):
+                continue
+            if score in RECORDED_MODEL_SCORES:
+                scores.add(score)
+        return scores
+
+    def _automatic_split_for_recording(self, rows: list[dict[str, str]], session_id: str) -> str:
+        """Choose a split that improves class coverage without source leakage."""
+        covered = {split: set() for split in ("train", "val", "test")}
+        for row in rows:
+            split = row.get("split")
+            if split in covered:
+                covered[split].update(self._recording_scores(row["recording_id"]))
+
+        # Keep the first source in train.  If exported labels are unavailable
+        # (for example during recovery of an old artifact), retain the simple
+        # train/val/test bootstrap behavior rather than guessing.
+        if not rows:
+            return "train"
+        scores = self._recording_scores(session_id)
+        if not scores:
+            present = {row.get("split") for row in rows}
+            for candidate in ("val", "test"):
+                if candidate not in present:
+                    return candidate
+            return "train"
+
+        gains = {
+            candidate: len(scores - covered[candidate])
+            for candidate in ("val", "test")
+        }
+        best_split = max(gains, key=lambda candidate: (gains[candidate], candidate == "val"))
+        return best_split if gains[best_split] else "train"
 
     def _run_training_process(self, session_id: str, command: list[str], log_path: Path) -> int:
         """Stream child-training output to both the persisted log and Docker stdout."""

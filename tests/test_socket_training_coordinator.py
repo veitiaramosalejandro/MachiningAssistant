@@ -162,6 +162,32 @@ def test_clean_training_root_bootstraps_required_source_splits(tmp_path):
         coordinator.close(wait=True)
 
 
+def test_clean_training_root_uses_new_labels_to_fill_eval_splits(tmp_path):
+    coordinator = TrainingCoordinator(data_root=tmp_path, auto_train=False)
+
+    def export_labels(session_id, scores):
+        recording_dir = tmp_path / "raw" / session_id
+        recording_dir.mkdir(parents=True)
+        (recording_dir / "events.json").write_text(
+            json.dumps({"annotations": [{"quality": score} for score in scores]}),
+            encoding="utf-8",
+        )
+
+    try:
+        export_labels("recording-train", [3])
+        export_labels("recording-val", range(1, 8))
+        export_labels("recording-test", range(1, 8))
+        export_labels("recording-next", range(1, 8))
+        for session_id in ("recording-train", "recording-val", "recording-test", "recording-next"):
+            coordinator._ensure_split(session_id)
+
+        with (tmp_path / "source_splits.csv").open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+        assert [row["split"] for row in rows] == ["train", "val", "test", "train"]
+    finally:
+        coordinator.close(wait=True)
+
+
 def test_exporter_uses_numeric_machining_activity_from_socket_contract(tmp_path):
     bridge = SocketTrainingBridge(tmp_path / "sessions", lambda _message: None)
     bridge.on_start(_start(1))
