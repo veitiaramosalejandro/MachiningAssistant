@@ -44,6 +44,7 @@ DEFAULT_MINIMUM_LABELED_WINDOWS: Final = 120
 # RTSP shutdown must be bounded. A stalled FFmpeg/RTSP read must not leave the
 # Analyzer protocol session permanently in ``stopping``.
 AUDIO_STOP_TIMEOUT_SECONDS: Final = 3.0
+AUDIO_STOP_CLEANUP_TIMEOUT_SECONDS: Final = 1.0
 PROJECT_ROOT: Final = Path(__file__).resolve().parents[1]
 DEFAULT_CERTIFICATE: Final = PROJECT_ROOT / "certs" / "machining-assistant-analyzer.crt"
 DEFAULT_PRIVATE_KEY: Final = PROJECT_ROOT / "certs" / "machining-assistant-analyzer.key"
@@ -162,14 +163,34 @@ class _AudioStreamWorker:
             if process is not None and process.returncode is None:
                 process.kill()
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            cleanup = asyncio.gather(task, return_exceptions=True)
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(cleanup), AUDIO_STOP_CLEANUP_TIMEOUT_SECONDS
+                )
+            except asyncio.TimeoutError:
+                # The child has already been killed and the protocol must not
+                # wait forever for a broken RTSP reader to acknowledge cancel.
+                self.logger(
+                    f"RTSP audio session {self.session_id} cleanup exceeded "
+                    f"{AUDIO_STOP_CLEANUP_TIMEOUT_SECONDS:g}s; continuing finalization"
+                )
             self.logger(
                 f"RTSP audio session {self.session_id} did not stop within "
                 f"{AUDIO_STOP_TIMEOUT_SECONDS:g}s; worker cancelled"
             )
         except asyncio.CancelledError:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            cleanup = asyncio.gather(task, return_exceptions=True)
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(cleanup), AUDIO_STOP_CLEANUP_TIMEOUT_SECONDS
+                )
+            except asyncio.TimeoutError:
+                self.logger(
+                    f"RTSP audio session {self.session_id} cleanup cancelled after "
+                    f"{AUDIO_STOP_CLEANUP_TIMEOUT_SECONDS:g}s"
+                )
             raise
         finally:
             self._task = None
