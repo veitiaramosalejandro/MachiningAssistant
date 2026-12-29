@@ -473,6 +473,8 @@ class ModelArtifactStore:
         target_dir.mkdir(parents=True, exist_ok=False)
         target = target_dir / "best.pt"
         shutil.copy2(checkpoint, target)
+        if metrics_path.is_file():
+            shutil.copy2(metrics_path, target_dir / "metrics.json")
         manifest = {
             "model": "cnn",
             "version": version,
@@ -507,6 +509,7 @@ class ModelArtifactStore:
                     metrics.get("task") != "classification"
                     or metrics.get("synthetic_only") is not False
                     or metrics.get("class_names") != list(EXPECTED_RECORDED_CLASS_NAMES)
+                    or _promotion_blockers(metrics_path)
                 ):
                     continue
                 candidates.append((metrics_path.stat().st_mtime, checkpoint))
@@ -658,16 +661,30 @@ class InferenceService:
     @staticmethod
     def _checkpoint_is_non_synthetic(checkpoint: Path) -> bool:
         metrics_path = checkpoint.with_name("metrics.json")
-        if not metrics_path.is_file():
+        metrics = None
+        if metrics_path.is_file():
+            try:
+                metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                return False
+        else:
+            # Published versions historically contained only best.pt.  New
+            # checkpoints also carry the immutable metrics object, so validate
+            # those artifacts without requiring a sidecar file.
+            try:
+                import torch
+                state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+                metrics = state.get("metrics") if isinstance(state, dict) else None
+            except (OSError, RuntimeError, TypeError, ValueError, ImportError):
+                return False
+        if not isinstance(metrics, dict):
             return False
-        try:
-            metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return False
+        blocker_source = metrics_path if metrics_path.is_file() else metrics
         return (
             metrics.get("task") == "classification"
             and metrics.get("synthetic_only") is False
             and metrics.get("class_names") == list(EXPECTED_RECORDED_CLASS_NAMES)
+            and not _promotion_blockers(blocker_source)
         )
 
     def _configured_checkpoint(self) -> Path | None:
@@ -842,7 +859,7 @@ class InferenceService:
             path = (self.artifact_root / relative).resolve()
             if self.artifact_root not in path.parents or not path.is_file():
                 return None
-            return path
+            return path if self._checkpoint_is_non_synthetic(path) else None
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 

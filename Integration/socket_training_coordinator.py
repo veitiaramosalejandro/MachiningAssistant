@@ -43,6 +43,21 @@ SAMPLE_WIDTH = 2
 WINDOW_FRAMES = SAMPLE_RATE_HZ * 5
 FRAME_BYTES = CHANNELS * SAMPLE_WIDTH
 SPLIT_FIELDS = ("recording_id", "source_recording_id", "split")
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) else default
+
+
+PROMOTION_MIN_VALIDATION_MACRO_F1 = _env_float("MODEL_MIN_VALIDATION_MACRO_F1", 0.50)
+PROMOTION_MIN_TEST_MACRO_F1 = _env_float("MODEL_MIN_TEST_MACRO_F1", 0.50)
+PROMOTION_REQUIRE_ALL_EVAL_CLASSES = os.getenv(
+    "MODEL_REQUIRE_ALL_EVAL_CLASSES", "true"
+).strip().casefold() not in {"0", "false", "no", "off"}
 VALID_SPLITS = {"train", "val", "test", "exclude"}
 PROMOTION_SPLITS = ("val", "test")
 # A model serving the monitor socket must expose the complete quality enum.
@@ -278,12 +293,15 @@ def _aligned_training_export(session_dir: Path) -> tuple[dict[float, dict[str, A
     return contexts, annotations
 
 
-def _promotion_blockers(metrics_path: Path) -> list[str]:
+def _promotion_blockers(metrics_path: Path | dict[str, Any]) -> list[str]:
     """Return explicit reasons why a trained checkpoint cannot be promoted."""
-    try:
-        metrics = json.loads(Path(metrics_path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return [f"cannot read metrics: {type(exc).__name__}"]
+    if isinstance(metrics_path, dict):
+        metrics = metrics_path
+    else:
+        try:
+            metrics = json.loads(Path(metrics_path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return [f"cannot read metrics: {type(exc).__name__}"]
     if not isinstance(metrics, dict):
         return ["metrics must be a JSON object"]
 
@@ -299,13 +317,39 @@ def _promotion_blockers(metrics_path: Path) -> list[str]:
             "metrics.class_names must be exactly the seven recorded quality classes "
             f"{list(EXPECTED_RECORDED_CLASS_NAMES)!r}; got {class_names!r}"
         ]
-    # Missing validation support is recorded in metrics and keeps the model in
-    # diagnostic_only mode, but it does not prevent serving a non-synthetic
-    # checkpoint. This allows the service to respond while the evaluation set
-    # is completed with real samples.
-    # Calibration and real-fault validation describe deployment maturity, not
-    # whether a non-synthetic checkpoint can be served. The bridge exposes
-    # those flags as diagnostic_only instead of blocking model promotion.
+    # A checkpoint is not promoted only because its labels have the right
+    # names.  It must also have an evaluation set that can measure every class
+    # and a useful macro-F1.  Otherwise a one-epoch/majority-class model can
+    # become current and return a confident but wrong class (for example 7 for
+    # an input labelled 5/Excellent).
+    for split_name, metric_key, minimum in (
+        ("validation", "validation", PROMOTION_MIN_VALIDATION_MACRO_F1),
+        ("test", "test", PROMOTION_MIN_TEST_MACRO_F1),
+    ):
+        split_metrics = metrics.get(metric_key)
+        if not isinstance(split_metrics, dict):
+            # Keep compatibility with old diagnostic metrics that did not
+            # persist the detailed evaluation object.
+            continue
+        macro_f1 = split_metrics.get("macro_f1")
+        if not isinstance(macro_f1, (int, float)) or not math.isfinite(float(macro_f1)):
+            blockers.append(f"{split_name}.macro_f1 is missing or invalid")
+        elif float(macro_f1) < minimum:
+            blockers.append(
+                f"{split_name}.macro_f1={float(macro_f1):.4f} is below the minimum {minimum:.4f}"
+            )
+        if PROMOTION_REQUIRE_ALL_EVAL_CLASSES:
+            per_class = split_metrics.get("per_class")
+            if isinstance(per_class, list) and len(per_class) == len(class_names):
+                missing = [
+                    class_names[index]
+                    for index, item in enumerate(per_class)
+                    if not isinstance(item, dict) or int(item.get("support", 0) or 0) < 1
+                ]
+                if missing:
+                    blockers.append(
+                        f"{split_name} has no ground-truth samples for classes {missing!r}"
+                    )
     return blockers
 
 

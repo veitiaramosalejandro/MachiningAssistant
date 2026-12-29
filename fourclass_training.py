@@ -51,9 +51,9 @@ LOCKED_SETTINGS = ('data_dir', 'batch_size', 'learning_rate', 'reconstruction_we
 
 
 def joint_loss(output, labels, signal, valid_frames, reconstruction_weight=.05, beta=.001,
-               override_targets=None, override_loss_weight=1.0):
+               override_targets=None, override_loss_weight=1.0, class_weights=None):
     """Only valid PCM frames contribute to reconstruction MSE; CNN padding does not."""
-    ce = F.cross_entropy(output['logits'], labels)
+    ce = F.cross_entropy(output['logits'], labels, weight=class_weights)
     mse = ce.new_zeros(())
     if 'reconstruction' in output:
         if output['reconstruction'].shape != signal.shape:
@@ -477,6 +477,14 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
     output = prepare_run_directory(args.output_dir, model_family, 'classification')
     torch.set_num_threads(settings['threads'])
     device = resolve_device(settings['device'])
+    # A single large class must not dominate the quality head.  Square-root
+    # inverse-frequency weighting is intentionally softer than full inverse
+    # frequency weighting, which would overfit the rare classes after only a
+    # few observations.  The weights are normalized around one for stable
+    # learning-rate behavior.
+    class_weight_values = np.sqrt(train_counts.sum() / np.maximum(train_counts, 1))
+    class_weight_values = class_weight_values / class_weight_values.mean()
+    class_weights = torch.as_tensor(class_weight_values, dtype=torch.float32, device=device)
     random.seed(settings['seed']); np.random.seed(settings['seed']); torch.manual_seed(settings['seed'])
     model_options = {'context_dim': context_dim, 'predict_overrides': settings['predict_overrides']} if context_dim else {
         'predict_overrides': settings['predict_overrides']
@@ -544,6 +552,7 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
                  'padding_frames': input_length-valid_frames, 'sample_rate': SAMPLE_RATE,
                  'class_names': class_names, 'num_classes': len(class_names),
                  'normalizer': normalizer, 'context_schema': context_schema, 'model_input': model_input,
+                 'class_weights': class_weight_values.tolist(),
                  'predict_overrides': settings['predict_overrides'],
                  'model_selection': 'validation sample macro F1 only',
                  'resumed_from': str(resume_path) if resume_path else None, **metadata}, output/'training_config.json')
@@ -603,6 +612,7 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
                     model(signal, reconstruct=settings['reconstruction_weight'] > 0, **inputs),
                     labels, signal, valid_frames, settings['reconstruction_weight'], settings['beta'],
                     override_targets=override_targets,
+                    class_weights=class_weights,
                 )
                 if not torch.isfinite(values['loss']):
                     raise RuntimeError('Non-finite classification training loss')
@@ -691,6 +701,7 @@ def run_training(StateClassifier, ModelConfig, model_family, argv=None, *, valid
                                     for split, subset in subsets.items()},
                    'sample_rate': SAMPLE_RATE, 'valid_frames': valid_frames, 'input_length': input_length,
                    'padding_frames': input_length-valid_frames,
+                   'class_weights': class_weight_values.tolist(),
                    'scores_calibrated': False, 'validated_for_real_machine_faults': False,
                    'final_checkpoint': str(output/'final.pt'), 'last_checkpoint': str(output/'last.pt'),
                    'model_input': model_input, 'quality_target': settings['quality_target'],
