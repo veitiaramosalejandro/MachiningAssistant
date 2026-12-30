@@ -75,6 +75,9 @@ services:
       TRAINING_MIN_LABELED_WINDOWS: ${TRAINING_MIN_LABELED_WINDOWS:-120}
       AUTO_TRAIN_ON_STOP: ${AUTO_TRAIN_ON_STOP:-true}
       TRAINING_PREDICT_OVERRIDES: ${TRAINING_PREDICT_OVERRIDES:-false}
+      MODEL_MIN_VALIDATION_MACRO_F1: ${MODEL_MIN_VALIDATION_MACRO_F1:-0.50}
+      MODEL_MIN_TEST_MACRO_F1: ${MODEL_MIN_TEST_MACRO_F1:-0.50}
+      MODEL_REQUIRE_ALL_EVAL_CLASSES: ${MODEL_REQUIRE_ALL_EVAL_CLASSES:-true}
       MODEL_ARTIFACT_ROOT: /app/models
       TRAINER_PORT: 7551
     volumes:
@@ -116,6 +119,12 @@ services:
       # auto uses CUDA when the probe succeeds and falls back to CPU. cuda is
       # strict and fails fast if Docker cannot expose the GPU.
       MACHINING_DEVICE: ${MACHINING_DEVICE:-auto}
+      # Inference must validate published artifacts with the same promotion
+      # policy used by the trainer. Otherwise a checkpoint accepted by the
+      # trainer can be rejected again when inference starts.
+      MODEL_MIN_VALIDATION_MACRO_F1: ${MODEL_MIN_VALIDATION_MACRO_F1:-0.50}
+      MODEL_MIN_TEST_MACRO_F1: ${MODEL_MIN_TEST_MACRO_F1:-0.50}
+      MODEL_REQUIRE_ALL_EVAL_CLASSES: ${MODEL_REQUIRE_ALL_EVAL_CLASSES:-true}
       INFERENCE_PORT: 7552
       ANALYSIS_TRACE: ${ANALYSIS_TRACE:-false}
       ANALYSIS_LOG_AUDIO_EVERY: ${ANALYSIS_LOG_AUDIO_EVERY:-25}
